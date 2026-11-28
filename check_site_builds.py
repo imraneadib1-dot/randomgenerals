@@ -250,6 +250,38 @@ check("a repeated line is cut",
       sitebuilder.join_continuation("<main>\n<p class=\"lead\">Fresh br",
                                     "<p class=\"lead\">Fresh bread daily</p>"),
       "<main>\n<p class=\"lead\">Fresh bread daily</p>")
+
+# The live failure: gpt-oss spends most of max_tokens thinking, so the
+# file comes back a few hundred characters long with finish 'length'.
+# That is a file to continue, not an empty one.
+short_calls = []
+
+
+def thinks_then_writes(key, label, messages, max_tokens, effort, small):
+    short_calls.append(label)
+    yield ("tick",)
+    if len(short_calls) == 1:
+        return "```css\n" + CSS[:290], "length"
+    return CSS[290:] + "\n```", "stop"
+
+
+gen = sitebuilder._write(thinks_then_writes, "css/main.css", "Writing css/main.css",
+                         [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+                         7000, "low", record=False)
+try:
+    while True:
+        next(gen)
+except StopIteration as done:
+    short_result = done.value
+except sitebuilder.EmptyFileError:
+    short_result = None
+check("a short reply cut off by length is continued, not 'not written'",
+      (short_result or "").rstrip("\n"), CSS.rstrip("\n"))
+check("...without a pointless second attempt",
+      [l for l in short_calls if "second attempt" in l], [])
+check("the file is the longest block, not a snippet before it",
+      sitebuilder._fenced("```css\n:root { --a: 1; }\n```\nThe file:\n```css\n" + CSS + "```\n"),
+      CSS.rstrip("\n"))
 check("fences around a continuation are dropped",
       sitebuilder.join_continuation("a { color: red; }\n", "```css\nb { margin: 0; }\n```"),
       "a { color: red; }\nb { margin: 0; }")

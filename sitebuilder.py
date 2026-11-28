@@ -199,18 +199,35 @@ def add_safety(files: dict) -> None:
 
 
 # ---------------------------------------------------------------- helpers
+_FENCE_OPEN = re.compile(r"(`{3,}|~{3,})[ \t]*([\w+-]*)[^\n]*\n")
+
+
 def _fenced(text: str, lang_hint: str = "") -> str:
-    """The body of the first fenced block, or the text itself when the
+    """The body of the LONGEST fenced block, or the text itself when the
     model skipped the fence. An unterminated fence (a cut-off reply) is
-    taken to the end."""
+    taken to the end.
+
+    The longest, not the first: a model that opens with a short snippet
+    ("the tokens this uses: ```css :root {...}```") and then writes the
+    file had the snippet taken as the file - a few hundred characters,
+    read as "the model did not write it"."""
     text = text or ""
-    m = re.search(r"(`{3,}|~{3,})[ \t]*([\w+-]*)[^\n]*\n", text)
-    if not m:
+    blocks, pos = [], 0
+    while True:
+        m = _FENCE_OPEN.search(text, pos)
+        if not m:
+            break
+        fence = m.group(1)
+        close = re.compile(r"\n" + re.escape(fence[0]) + "{%d,}[ \t]*(\n|$)"
+                           % len(fence)).search(text, m.end() - 1)
+        if not close:
+            blocks.append(text[m.end():])
+            break
+        blocks.append(text[m.end():close.start()])
+        pos = close.end()
+    if not blocks:
         return text.strip()
-    fence = m.group(1)
-    body = text[m.end():]
-    close = re.search(r"\n" + re.escape(fence[0]) + "{%d,}[ \t]*(\n|$)" % len(fence), body)
-    return (body[:close.start()] if close else body).strip("\n")
+    return max(blocks, key=len).strip("\n")
 
 
 def _unfence_continuation(text: str) -> str:
@@ -662,10 +679,19 @@ def _write(llm, name, label, messages, max_tokens, effort, small=False, min_char
     floor = MIN_FILE_CHARS.get(name, 1) if min_chars is None else min_chars
     text, finish = yield from llm(name, label, messages, max_tokens, effort, small)
     body = _fenced(text)
-    if len(body.strip()) < floor:
+    if len(body.strip()) < floor and finish == "length" and body.strip():
+        # NOT an empty file: the model began it and ran out of room -
+        # its thinking spent most of the allowance (gpt-oss counts it
+        # against max_tokens). That is a file to continue, like any
+        # other "length" stop. Measured: css/main.css came back as 183,
+        # 295 and 378 chars in a row and was thrown away as "not
+        # written" each time, taking the whole build with it.
+        log("%s stopped for length after %d chars; continuing it" % (name, len(body.strip())))
+    elif len(body.strip()) < floor:
         # Almost always the thinking ate the allowance. Ask again with
         # less of it, and say plainly that the file itself is wanted.
-        log("%s came back with %d chars; asking again" % (name, len(body.strip())))
+        log("%s came back with %d chars (finish=%s); asking again"
+            % (name, len(body.strip()), finish))
         # The instruction is added to the SAME request, not sent as a new
         # message: a third message lets the budget fitter drop the task
         # itself to make room, and the model then writes a file from
@@ -677,12 +703,15 @@ def _write(llm, name, label, messages, max_tokens, effort, small=False, min_char
         text, finish = yield from llm(name, label + " (second attempt)", retry,
                                       max_tokens, "low", small)
         body = _fenced(text)
-        if len(body.strip()) < floor:
+        if len(body.strip()) < floor and not (finish == "length" and body.strip()):
             raise EmptyFileError("The model did not write %s - try again in a minute." % name)
     if record:
         yield ("partial", name, body)
-    return (yield from continue_file(llm, name, label, messages, body, finish,
-                                     max_tokens, small, record))
+    body = yield from continue_file(llm, name, label, messages, body, finish,
+                                    max_tokens, small, record)
+    if len(body.strip()) < floor:
+        raise EmptyFileError("The model did not write %s - try again in a minute." % name)
+    return body
 
 
 def continue_file(llm, name, label, messages, body, finish, max_tokens, small=False,
