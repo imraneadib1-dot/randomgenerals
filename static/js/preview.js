@@ -22,6 +22,46 @@ export function isPreviewable(lang, content) {
   return /<html[\s>]|<!doctype html/i.test(content);
 }
 
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr"]);
+const RAW_TEXT = new Set(["script", "style", "textarea", "title"]);
+
+/** A page cut off part-way, made renderable: a tag cut in half at the
+ *  very end is dropped, an open comment is closed, and every element
+ *  still open is closed in order. Used for the PREVIEW only - the code
+ *  itself is kept exactly as the model wrote it. A complete document
+ *  comes back untouched. */
+export function closeOpenTags(html) {
+  let s = String(html || "");
+  if (/<\/html>\s*$/i.test(s)) return s;
+  s = s.replace(/<\/?[a-zA-Z][^<>]*$/, "");     // "<div class="hero" - cut mid-tag
+  const stack = [];
+  const re = /<!--[\s\S]*?(-->|$)|<(\/?)([a-zA-Z][\w-]*)\b[^>]*?(\/?)>/g;
+  let m;
+  while ((m = re.exec(s))) {
+    if (!m[3]) {                                   // a comment
+      if (m[1] !== "-->") { s += "-->"; break; }   // ...cut off inside it
+      continue;
+    }
+    const name = m[3].toLowerCase();
+    if (m[2]) {
+      const i = stack.lastIndexOf(name);
+      if (i !== -1) stack.length = i;
+      continue;
+    }
+    if (VOID_TAGS.has(name) || m[4]) continue;
+    stack.push(name);
+    if (RAW_TEXT.has(name)) {
+      // Its content is not markup: jump to its end tag, or stop here
+      // when the cut came inside it.
+      const end = s.toLowerCase().indexOf("</" + name, re.lastIndex);
+      if (end === -1) break;
+      re.lastIndex = end;
+    }
+  }
+  return s + stack.reverse().map((n) => `</${n}>`).join("");
+}
+
 export function downloadBlob(content, filename, mime) {
   const blob = new Blob([content], { type: mime });
   const a = document.createElement("a");

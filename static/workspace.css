@@ -1929,6 +1929,18 @@ html[data-motion="reduced"] .artifact-inner {
 .site-card-body {
   margin-top: 12px;
 }
+/* A build that stopped (static/js/builds.js): the file it was writing
+   when it stopped is marked as unfinished. */
+.site-file.is-partial {
+  background: transparent;
+  outline: 1px dashed var(--ws-glass-border-strong);
+  outline-offset: -1px;
+}
+.build-card-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ws-ink-2);
+}
 .site-publish,
 .site-actions {
   display: flex;

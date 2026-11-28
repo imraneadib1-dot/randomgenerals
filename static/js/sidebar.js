@@ -5,6 +5,7 @@ import { toast } from "./toast.js";
 import { readPref, writePref } from "./appearance.js";
 import { showEmptyState } from "./bays.js";
 import { markReplyKind, renderToolDisplay, replyKindOf } from "./chat.js";
+import { restoreBuilds } from "./builds.js";
 import { appShell, chatLog, clearThreadsBtn, deleteBtn, emptyState, newChatBtn, sidebar, sidebarCollapseBtn, threadList, topbarTitle } from "./dom.js";
 import { addMessage, addMessageActions, renderContent, renderMsgAttachments, renderReceipt, renderSourceChips } from "./message.js";
 import { relativeTime } from "./strength.js";
@@ -324,6 +325,9 @@ export async function openThread(tid) {
     }
   });
 
+  // A website build of this chat that stopped and left no turn behind
+  // (or that only this browser kept) still gets its card.
+  restoreBuilds(tid);
   loadThreadList();
 }
 

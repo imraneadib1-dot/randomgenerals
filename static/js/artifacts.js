@@ -1,6 +1,6 @@
 import { readPref, writePref } from "./appearance.js";
 import { renderMarkdown } from "./markdown.js";
-import { downloadBlob } from "./preview.js";
+import { closeOpenTags, downloadBlob } from "./preview.js";
 
 /* ----------------------------------------------------------------
    The workspace pane - code and documents beside the conversation.
@@ -391,6 +391,9 @@ function withSiblings(html, block) {
 }
 
 function pageFor(kind, content, block) {
+  // A page cut off part-way (a build that stopped) still renders: its
+  // open tags are closed for the preview, the code itself left as is.
+  if (kind === "html") content = closeOpenTags(content);
   if (kind === "html" && block) content = withSiblings(content, block);
   if (kind === "svg") {
     return '<!doctype html><meta charset="utf-8"><body style="margin:0;min-height:100vh;' +

@@ -634,6 +634,32 @@ CREATE TABLE IF NOT EXISTS site_submissions (
 );
 CREATE INDEX IF NOT EXISTS idx_site_submissions ON site_submissions(site_id, created);
 
+-- A website build as it happens (app.py's _BuildRecorder). Written
+-- while the build runs, so a build that stops part-way - the tab
+-- closed, the model ran out of room, a provider gave up - still has
+-- every file it finished and the one it was writing, and can be
+-- continued. files_json holds the code exactly as the model wrote it;
+-- state_json what resuming needs (the plan, the photos, which files
+-- are finished, which one was part-way). A finished build becomes a
+-- row in `sites`; this row stays as its record.
+CREATE TABLE IF NOT EXISTS site_builds (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    thread_id     TEXT,
+    site_id       TEXT,
+    kind          TEXT NOT NULL DEFAULT 'build',
+    prompt        TEXT NOT NULL DEFAULT '',
+    files_json    TEXT NOT NULL DEFAULT '{}',
+    state_json    TEXT NOT NULL DEFAULT '{}',
+    status        TEXT NOT NULL DEFAULT 'generating',
+    finish_reason TEXT,
+    error         TEXT,
+    continuations INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_site_builds_owner ON site_builds(user_id, thread_id, updated_at);
+
 -- SKILLS, PLUGINS AND APP CONNECTIONS (extensions.py, mcp_client.py).
 --
 -- A skill someone wrote: instructions applied when they type /slug, or
@@ -2767,6 +2793,91 @@ def site_get(site_id):
         "SELECT * FROM sites WHERE id = ?", (site_id,)).fetchone())
 
 
+# ---------------------------------------------------------------- site builds
+BUILD_STATUSES = ("generating", "complete", "interrupted", "error")
+
+
+def _build_row(row):
+    if row is None:
+        return None
+    d = dict(row)
+    d["files"] = json.loads(d.pop("files_json") or "{}")
+    d["state"] = json.loads(d.pop("state_json") or "{}")
+    return d
+
+
+def build_create(build_id, user_id, thread_id, kind, prompt, files, state, now, site_id=None):
+    conn = _connect()
+    with _lock:
+        conn.execute(
+            "INSERT INTO site_builds (id, user_id, thread_id, site_id, kind, prompt, "
+            "files_json, state_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?)",
+            (build_id, user_id, thread_id, site_id, kind, prompt or "",
+             json.dumps(files or {}), json.dumps(state or {}), now, now))
+        conn.commit()
+
+
+_BUILD_FIELDS = {"status", "finish_reason", "error", "site_id", "continuations"}
+
+
+def build_update(build_id, now, files=None, state=None, **fields):
+    """Save a build's code and/or state, and any of status, finish_reason,
+    error, site_id, continuations. Only what is passed is written."""
+    sets, args = ["updated_at = ?"], [now]
+    if files is not None:
+        sets.append("files_json = ?")
+        args.append(json.dumps(files))
+    if state is not None:
+        sets.append("state_json = ?")
+        args.append(json.dumps(state))
+    for key, value in fields.items():
+        if key not in _BUILD_FIELDS:
+            raise ValueError("unknown build field %r" % key)
+        if key == "status" and value not in BUILD_STATUSES:
+            raise ValueError("unknown build status %r" % value)
+        sets.append("%s = ?" % key)
+        args.append(value)
+    conn = _connect()
+    with _lock:
+        conn.execute("UPDATE site_builds SET %s WHERE id = ?" % ", ".join(sets),
+                     args + [build_id])
+        conn.commit()
+
+
+def build_claim(build_id, now):
+    """Mark a stopped build as generating again, once: False when it was
+    not stopped (already running, or finished) - so two Continue presses
+    cannot both resume it."""
+    conn = _connect()
+    with _lock:
+        cur = conn.execute(
+            "UPDATE site_builds SET status = 'generating', finish_reason = NULL, "
+            "error = NULL, continuations = continuations + 1, updated_at = ? "
+            "WHERE id = ? AND status IN ('interrupted', 'error')", (now, build_id))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def build_get(build_id):
+    return _build_row(_connect().execute(
+        "SELECT * FROM site_builds WHERE id = ?", (build_id,)).fetchone())
+
+
+def builds_for(user_id, thread_id=None, limit=50):
+    """A person's builds, newest first - one conversation's when
+    thread_id is given."""
+    if thread_id:
+        rows = _connect().execute(
+            "SELECT * FROM site_builds WHERE user_id = ? AND thread_id = ? "
+            "ORDER BY created_at DESC LIMIT ?", (user_id, thread_id, int(limit))).fetchall()
+    else:
+        rows = _connect().execute(
+            "SELECT * FROM site_builds WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            (user_id, int(limit))).fetchall()
+    return [_build_row(r) for r in rows]
+
+
 def site_by_slug(slug):
     return _site_row(_connect().execute(
         "SELECT * FROM sites WHERE slug = ? AND published_json IS NOT NULL",
@@ -2870,6 +2981,10 @@ def reassign_sites(from_owner, to_owner):
     with _lock:
         cur = conn.execute("UPDATE sites SET owner_id = ? WHERE owner_id = ?",
                            (to_owner, from_owner))
+        # The builds behind them (finished or stopped) go with them, or a
+        # guest who signs in mid-way could no longer continue their own.
+        conn.execute("UPDATE site_builds SET user_id = ? WHERE user_id = ?",
+                     (to_owner, from_owner))
         conn.commit()
         return cur.rowcount
 

@@ -8855,6 +8855,7 @@ def _stream_reply(thread, provider, model, web_results, files, strength):
         f.get("kind") == "image" for f in files)), strength)
     if site_job is not None:
         site_job["model"] = provider      # a site is built by the model picked
+        site_job["model_name"] = model
     site_block = "" if site_job else _website_block(thread, asked)
     if site_block:
         system_prompt = system_prompt + "\n\n" + site_block
@@ -9326,6 +9327,15 @@ def _stream_reply(thread, provider, model, web_results, files, strength):
                     full_reply += extra
                     yield extra
         except GeneratorExit:
+            # The tab closed or the network dropped mid-build. The code
+            # written so far is already in site_builds (_record_build's
+            # finally ran first, on the way out); the turn records it
+            # too, so reopening the chat shows it with its Continue card.
+            # No yield here - a closed generator cannot send anything.
+            if site_job is not None and site_job.get("build_id"):
+                full_reply = _partial_site_text(db.build_get(site_job["build_id"]))
+                reply_kind = "error"
+                tools_used.displays.append({"kind": "build", "id": site_job["build_id"]})
             raise
         except Exception as e:
             # A backstop for anything unexpected from the streamer - a
@@ -9335,13 +9345,25 @@ def _stream_reply(thread, provider, model, web_results, files, strength):
             # a requests error carries a host, a port and a pool state.
             app.logger.warning("reply failed on %s: %s", provider, e)
             reply_kind = "error"
-            if site_job is not None:
-                # A build that stopped says so, and nothing half-made is
-                # saved: a blank site is worse than no site.
-                full_reply = ("[The website build stopped: %s Nothing was "
-                              "saved - send the request again to retry.]"
-                              % (str(e) if isinstance(e, (sitebuilder.EmptyFileError, RuntimeError))
-                                 else "the model stopped answering."))
+            if site_job is not None and site_job.get("build_id"):
+                # A build that stopped says so - and keeps what it wrote.
+                # It is an error turn (never sent back to the model, never
+                # charged), shown with the code so far and a card that
+                # continues or downloads it.
+                display = {"kind": "build", "id": site_job["build_id"]}
+                tools_used.displays.append(display)
+                full_reply = _partial_site_text(db.build_get(site_job["build_id"]),
+                                                _stopped_build_why(e))
+                yield stream_event({"event": "reply", "kind": reply_kind})
+                yield stream_event({"tool": "build-stopped", "status": "done",
+                                    "label": "Saved the code written so far",
+                                    "display": display})
+                yield full_reply
+                return
+            elif site_job is not None:
+                full_reply = ("[The website build stopped: %s Send the request "
+                              "again to retry.]" % (_stopped_build_why(e)
+                                                     or "the model stopped answering."))
             else:
                 full_reply = ("[Something went wrong talking to %s. Try "
                               "sending that again.]" % _channel_name(provider))
@@ -9640,14 +9662,32 @@ def _builder_llm(usage: dict, use_gemma: bool = False):
     return llm
 
 
-def _drive(gen):
+def _drive(gen, rec=None):
     """Run a builder generator, turning its events into stream events.
-    Returns what the builder returns."""
+    Returns what the builder returns.
+
+    With a recorder (_BuildRecorder), the code is saved as it is written:
+    the builder's "plan" / "partial" / "file" events go to it, and the
+    browser gets each file's text as well, for its own backup copy
+    (static/js/builds.js). Every event gives the recorder a chance to
+    write what is still unsaved - the 2-second rule needs a clock, and
+    the ticks during a model call are it."""
     try:
         ev = next(gen)
         while True:
             kind = ev[0]
-            if kind == "step":
+            if rec is not None:
+                if kind in ("plan", "partial", "file"):
+                    rec.on(ev)
+                else:
+                    rec.flush()
+            if kind == "plan":
+                pass
+            elif kind in ("partial", "file"):
+                if rec is not None:
+                    yield stream_event({"event": "build", "id": rec.id, "file": ev[1],
+                                        "body": ev[2], "done": kind == "file"})
+            elif kind == "step":
                 _, key, status, label = ev
                 yield stream_event({"tool": "build-" + key, "status": status,
                                     "label": label})
@@ -9660,6 +9700,248 @@ def _drive(gen):
             ev = next(gen)
     except StopIteration as stop:
         return stop.value
+
+
+# ---- SAVED AS IT IS WRITTEN ------------------------------------------
+# A build used to live in sitebuilder's local `files` dict until the very
+# end: db.site_save ran only after every file and the review, so a build
+# that stopped part-way - the tab closed, the model ran out of room four
+# times, a provider gave up - lost every file it had finished, and said
+# "Nothing was saved". Now each build has a row in site_builds from its
+# first moment, written as the code arrives, and always written once more
+# however it ends.
+ACTIVE_BUILDS: set[str] = set()     # running in this process (one worker - see deploy/)
+ACTIVE_BUILDS_LOCK = threading.Lock()
+BUILD_SAVE_SECONDS = 2.0            # write what is unsaved at least this often...
+BUILD_SAVE_BYTES = 2048             # ...or as soon as this much is waiting
+
+# Why a build stopped, in words for the person reading the chat.
+_BUILD_STOP_WHY = {
+    "length": "the model kept running out of room",
+    "client_disconnected": "the connection closed",
+    "timeout": "the model took too long to answer",
+    "server_restart": "the server restarted",
+}
+
+
+class _BuildRecorder:
+    """The site_builds row of one build, kept up to date.
+
+    `files` is the code exactly as the model wrote it - finished files
+    and the one being written. `state` is what resuming needs: the
+    pipeline (mode), the brief, the plan, the photos, which files are
+    finished (done) and which one was part-way (partial)."""
+
+    def __init__(self, build_id: str, files: dict | None = None, state: dict | None = None):
+        self.id = build_id
+        self.files = dict(files or {})
+        self.state = dict(state or {})
+        self.state["done"] = list(self.state.get("done") or [])
+        self._dirty = False
+        self._unsaved = 0
+        self._last = time.monotonic()
+
+    def on(self, ev) -> None:
+        kind = ev[0]
+        if kind == "plan":
+            _, plan, extra = ev
+            self.state["plan"] = plan
+            if extra.get("touched"):
+                self.state["touched"] = list(extra["touched"])
+            self._dirty = True
+            self.flush(force=True)      # without the plan nothing can resume
+            return
+        _, name, body = ev
+        grew = abs(len(body) - len(self.files.get(name) or "")) or 1
+        self.files[name] = body
+        if kind == "file":
+            if name not in self.state["done"]:
+                self.state["done"].append(name)
+            if self.state.get("partial") == name:
+                self.state["partial"] = None
+        else:
+            self.state["partial"] = name
+        self._dirty = True
+        self._unsaved += grew
+        self.flush()
+
+    def flush(self, force: bool = False) -> None:
+        """Write what is unsaved - at once when forced, otherwise when
+        2 KB is waiting or 2 seconds have passed since the last write."""
+        if not self._dirty:
+            return
+        if (not force and self._unsaved < BUILD_SAVE_BYTES
+                and time.monotonic() - self._last < BUILD_SAVE_SECONDS):
+            return
+        try:
+            db.build_update(self.id, now_iso(), files=self.files, state=self.state)
+        except Exception as e:                          # noqa: BLE001
+            # Left dirty, so the next event (or the final save) tries again.
+            app.logger.warning("[builds] could not save %s: %s", self.id, e)
+            return
+        self._dirty = False
+        self._unsaved = 0
+        self._last = time.monotonic()
+
+    def finish(self, status: str, reason: str | None, error: str | None = None,
+               site_id: str | None = None) -> None:
+        fields: dict[str, Any] = {"status": status, "finish_reason": reason,
+                                  "error": (error or "")[:500] or None}
+        if site_id:
+            fields["site_id"] = site_id
+        for attempt in (1, 2):
+            try:
+                db.build_update(self.id, now_iso(), files=self.files, state=self.state, **fields)
+                self._dirty = False
+                return
+            except Exception as e:                      # noqa: BLE001
+                app.logger.warning("[builds] final save of %s failed (try %d): %s",
+                                   self.id, attempt, e)
+                time.sleep(0.2)
+
+
+def _is_timeout(e: BaseException) -> bool:
+    return (isinstance(e, (TimeoutError, FuturesTimeout))
+            or "timeout" in type(e).__name__.lower()
+            or "timed out" in str(e).lower())
+
+
+def _record_build(rec, work, owner, thread_id, site_id, kind="build", prompt="",
+                  create=True):
+    """Run a build's `work` (a generator of stream events that returns the
+    project), save the finished project as a site, and in every case -
+    finished, failed, or abandoned by a closed tab - save the build row
+    with how it ended. Generator; returns the project.
+
+    The status: 'complete'; 'interrupted' when the connection closed
+    (GeneratorExit - the server closes the stream when the browser is
+    gone, and `finally` still runs), the model timed out, or a file was
+    still unfinished after its continuations (finish_reason 'length');
+    'error' for anything else."""
+    if create:
+        db.build_create(rec.id, owner, thread_id, kind, prompt, rec.files, rec.state,
+                        now_iso(), site_id=site_id if kind == "revise" else None)
+    with ACTIVE_BUILDS_LOCK:
+        ACTIVE_BUILDS.add(rec.id)
+    status, reason, error = "error", "exception", None
+    try:
+        yield stream_event({"event": "build", "id": rec.id, "thread_id": thread_id,
+                            "status": "generating"})
+        project = yield from work
+        db.site_save(site_id, owner, thread_id, project["name"], project["plan"],
+                     project["files"], now_iso())
+        rec.files = dict(project["files"])
+        rec.state["partial"] = None
+        status, reason = "complete", "stop"
+        return project
+    except GeneratorExit:
+        status, reason = "interrupted", "client_disconnected"
+        raise
+    except sitebuilder.CutOff as e:
+        status, reason, error = "interrupted", "length", str(e)
+        raise
+    except Exception as e:
+        status, reason = ("interrupted", "timeout") if _is_timeout(e) else ("error", type(e).__name__)
+        error = str(e)
+        raise
+    finally:
+        with ACTIVE_BUILDS_LOCK:
+            ACTIVE_BUILDS.discard(rec.id)
+        rec.finish(status, reason, error, site_id=site_id if status == "complete" else None)
+        log = app.logger.info if status == "complete" else app.logger.warning
+        log("[builds] %s ended %s (%s), %d file(s) saved%s", rec.id, status, reason,
+            len(rec.files), (": " + error[:200]) if error else "")
+
+
+def _settle_stale(b):
+    """A row still 'generating' that no thread here is running belongs to
+    a build the server lost - a restart or a deploy mid-build. It is
+    interrupted, and says so, rather than 'generating' forever."""
+    if b and b["status"] == "generating":
+        with ACTIVE_BUILDS_LOCK:
+            running = b["id"] in ACTIVE_BUILDS
+        if not running:
+            db.build_update(b["id"], now_iso(), status="interrupted",
+                            finish_reason="server_restart")
+            b["status"], b["finish_reason"] = "interrupted", "server_restart"
+    return b
+
+
+def _files_markdown(files: dict) -> list[str]:
+    """Each file as a fenced block whose first line names it - what the
+    preview panel (static/js/artifacts.js) reads the project back from."""
+    lines = []
+    for name, body in files.items():
+        lang = sitebuilder.lang_of(name)
+        fence = "````" if name.endswith(".md") else "```"
+        ext = os.path.splitext(name)[1].lower()
+        if ext in (".html", ".md"):
+            label = "<!-- %s -->" % name
+        elif ext in (".css",):
+            label = "/* %s */" % name
+        elif ext in (".js", ".ts", ".rs"):
+            label = "// %s" % name
+        elif ext == ".json":
+            # JSON has no comments; the file's name goes on a line of its
+            # own that the page reads and strips (see readFilename).
+            label = "// %s" % name
+        else:
+            label = "# %s" % name
+        lines.append("%s%s\n%s\n%s\n%s" % (fence, lang, label, body.rstrip("\n"), fence))
+    return lines
+
+
+def _build_total(b) -> int:
+    state = b["state"]
+    plan = state.get("plan") or {}
+    mode = state.get("mode")
+    if mode in ("revise", "revise_premium"):
+        return len(state.get("touched") or []) or len(state.get("done") or [])
+    if mode == "premium":
+        return len(sitebuilder._premium_steps(plan))
+    return len(sitebuilder.STANDARD_STEPS)
+
+
+def _partial_site_text(b, why: str | None = None) -> str:
+    """The turn a stopped build leaves in the chat: what happened, and
+    the code written so far - shown and previewable like a finished
+    build's, with the card's Continue and Download under it."""
+    if not b:
+        return "[The website build stopped before anything was written. Send the request again to retry.]"
+    state = b["state"]
+    why = (why or _BUILD_STOP_WHY.get(b.get("finish_reason") or "")
+           or "the model stopped answering").strip().rstrip(".")
+    if not isinstance(state.get("plan"), dict):
+        return ("**Generation stopped** - %s. It stopped while planning, before any code "
+                "was written - send the request again to retry." % why)
+    done = [n for n in state.get("done") or [] if n in b["files"]]
+    partial = state.get("partial") if state.get("partial") in b["files"] else None
+    if state.get("mode") in ("revise", "revise_premium"):
+        # A revision's other files are the project as it was - only what
+        # changed is worth showing.
+        shown = {n: b["files"][n] for n in done + ([partial] if partial else [])}
+    else:
+        shown = dict(b["files"])
+    lines = ["**Generation stopped** - %s. Your code so far is saved." % why, "",
+             "%d of %d file%s written%s. Press **Continue** on the card to finish it, "
+             "or **Download** what is there." % (
+                 len(done), _build_total(b), "" if _build_total(b) == 1 else "s",
+                 ", and %s part-way" % partial if partial else "")]
+    if shown:
+        lines.append("")
+        lines.extend(_files_markdown(shown))
+    return "\n".join(lines)
+
+
+def _stopped_build_why(e: BaseException) -> str | None:
+    """What a build's exception may tell the person. The builder's own
+    errors are written for them; anything else is a library talking -
+    hosts, ports, pool states - and goes to the log only."""
+    if isinstance(e, (sitebuilder.EmptyFileError, RuntimeError)):
+        return str(e)
+    if _is_timeout(e):
+        return _BUILD_STOP_WHY["timeout"]
+    return None
 
 
 def _site_reply_text(project: dict, revised: list[str] | None) -> str:
@@ -9707,23 +9989,7 @@ def _site_reply_text(project: dict, revised: list[str] | None) -> str:
         lines = ["Updated **%s**: %s. Publish again from the card to put the "
                  "new version live." % (plan["name"], ", ".join(revised))]
     lines.append("")
-    for name, body in files.items():
-        lang = sitebuilder.lang_of(name)
-        fence = "````" if name.endswith(".md") else "```"
-        ext = os.path.splitext(name)[1].lower()
-        if ext in (".html", ".md"):
-            label = "<!-- %s -->" % name
-        elif ext in (".css",):
-            label = "/* %s */" % name
-        elif ext in (".js", ".ts", ".rs"):
-            label = "// %s" % name
-        elif ext == ".json":
-            # JSON has no comments; the file's name goes on a line of its
-            # own that the page reads and strips (see readFilename).
-            label = "// %s" % name
-        else:
-            label = "# %s" % name
-        lines.append("%s%s\n%s\n%s\n%s" % (fence, lang, label, body.rstrip("\n"), fence))
+    lines.extend(_files_markdown(files))
     return "\n".join(lines)
 
 
@@ -9758,46 +10024,63 @@ def _site_research(brief: str) -> tuple[str, int]:
 
 
 def _run_site_job(job, thread, asked, usage):
-    """The whole build or revision, streamed. Returns (reply, display)."""
+    """The whole build or revision, streamed. Returns (reply, display).
+    The build's id goes on `job` first thing, so whoever catches a stop
+    can find what was saved."""
     owner = current_owner_id()
     llm = _builder_llm(usage, use_gemma=job.get("model") == "google")
+    build_id = uuid.uuid4().hex[:16]
+    job["build_id"] = build_id
+    who = {"provider": job.get("model"), "model_name": job.get("model_name")}
     if job["kind"] == "build":
         premium = job.get("premium")
-        notes = ""
-        if premium:
-            yield stream_event({"tool": "build-research", "status": "start",
-                                "label": "Researching the domain on the web"})
-            notes, count = _site_research(asked)
-            yield stream_event({"tool": "build-research", "status": "done",
-                                "label": "Read %d sources" % count if count
-                                else "No research found - designing from the brief"})
-        yield stream_event({"tool": "build-photos", "status": "start",
-                            "label": "Finding real photos"})
-        photos = imagesearch.photos_for(asked, 12 if premium else 8)
-        yield stream_event({"tool": "build-photos", "status": "done",
-                            "label": "Found %d photos" % len(photos) if photos
-                            else "No photos found - using illustration instead"})
-        credit = imagesearch.credit_line(photos) if photos else ""
-        if premium:
-            project = yield from _drive(sitebuilder.build_premium(asked, photos, credit, notes, llm))
-        else:
-            project = yield from _drive(sitebuilder.build(asked, photos, credit, llm))
+        rec = _BuildRecorder(build_id, state=dict(who, mode="premium" if premium else "build",
+                                                  brief=asked))
         site_id = uuid.uuid4().hex[:16]
         revised = None
+
+        def work():
+            notes = ""
+            if premium:
+                yield stream_event({"tool": "build-research", "status": "start",
+                                    "label": "Researching the domain on the web"})
+                notes, count = _site_research(asked)
+                yield stream_event({"tool": "build-research", "status": "done",
+                                    "label": "Read %d sources" % count if count
+                                    else "No research found - designing from the brief"})
+            yield stream_event({"tool": "build-photos", "status": "start",
+                                "label": "Finding real photos"})
+            photos = imagesearch.photos_for(asked, 12 if premium else 8)
+            yield stream_event({"tool": "build-photos", "status": "done",
+                                "label": "Found %d photos" % len(photos) if photos
+                                else "No photos found - using illustration instead"})
+            rec.state["photos"] = photos
+            credit = imagesearch.credit_line(photos) if photos else ""
+            if premium:
+                return (yield from _drive(sitebuilder.build_premium(
+                    asked, photos, credit, notes, llm), rec))
+            return (yield from _drive(sitebuilder.build(asked, photos, credit, llm), rec))
     else:
         site = job["site"]
-        photos = []
-        if _WANTS_PHOTOS.search(asked):
-            photos = imagesearch.photos_for(
-                (site["plan"].get("name") or "") + " " + asked, 8)
-        reviser = (sitebuilder.revise_premium if site["plan"].get("premium")
-                   else sitebuilder.revise)
-        project = yield from _drive(reviser(
-            asked, {"plan": site["plan"], "files": site["files"]}, photos, llm))
+        premium = bool(site["plan"].get("premium"))
+        rec = _BuildRecorder(build_id, files=site["files"],
+                             state=dict(who, mode="revise_premium" if premium else "revise",
+                                        brief=asked))
         site_id = site["id"]
+
+        def work():
+            photos = []
+            if _WANTS_PHOTOS.search(asked):
+                photos = imagesearch.photos_for(
+                    (site["plan"].get("name") or "") + " " + asked, 8)
+            rec.state["photos"] = photos
+            reviser = sitebuilder.revise_premium if premium else sitebuilder.revise
+            return (yield from _drive(reviser(
+                asked, {"plan": site["plan"], "files": site["files"]}, photos, llm), rec))
+    project = yield from _record_build(rec, work(), owner, thread.get("id"), site_id,
+                                       kind=job["kind"], prompt=asked)
+    if job["kind"] != "build":
         revised = project.get("touched") or []
-    db.site_save(site_id, owner, thread.get("id"), project["name"],
-                 project["plan"], project["files"], now_iso())
     saved = db.site_get(site_id)
     display = {"kind": "site", "id": site_id, "name": project["name"],
                "slug": project["plan"]["slug"], "version": saved["version"],
@@ -9831,6 +10114,166 @@ def _site_view(site) -> dict:
         "submissions": db.submission_count(site["id"]),
         "domain": PUBLISH_DOMAIN,
     }
+
+
+# ---- builds: read back, and continue ----------------------------------
+def _own_build(build_id):
+    """The build, when it is the caller's. 404 either way otherwise, as
+    for threads and sites, so a guessed id says nothing."""
+    b = db.build_get(build_id)
+    if not b or b["user_id"] != current_owner_id():
+        return None
+    return _settle_stale(b)
+
+
+def _build_view(b, with_files: bool = True) -> dict:
+    state = b["state"]
+    view = {
+        "id": b["id"], "thread_id": b["thread_id"], "site_id": b["site_id"],
+        "kind": b["kind"], "prompt": (b["prompt"] or "")[:300],
+        "status": b["status"], "finish_reason": b["finish_reason"],
+        "continuations": b["continuations"],
+        "created_at": b["created_at"], "updated_at": b["updated_at"],
+        "file_names": list(b["files"].keys()),
+        "done": list(state.get("done") or []),
+        "partial": state.get("partial"),
+        "total": _build_total(b) if isinstance(state.get("plan"), dict) else None,
+        "name": (state.get("plan") or {}).get("name"),
+        "can_continue": (b["status"] in ("interrupted", "error")
+                         and isinstance(state.get("plan"), dict)),
+    }
+    if with_files:
+        view["files"] = b["files"]
+    return view
+
+
+@app.route("/api/builds", methods=["GET"])
+def list_builds():
+    """A person's builds, newest first; ?chat_id= (or thread_id=) for one
+    conversation's - what the page reads when a chat is opened, so a
+    build that stopped is never lost behind a reload."""
+    tid = (request.args.get("chat_id") or request.args.get("thread_id") or "").strip() or None
+    builds = [_settle_stale(b) for b in db.builds_for(current_owner_id(), tid)]
+    return jsonify({"builds": [_build_view(b, with_files=False) for b in builds]})
+
+
+@app.route("/api/builds/<build_id>", methods=["GET"])
+def get_build(build_id):
+    b = _own_build(build_id)
+    if not b:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(_build_view(b))
+
+
+@app.route("/api/builds/<build_id>/continue", methods=["POST"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def continue_build(build_id):
+    """Pick a stopped build up where it stopped, streamed like a build
+    in the chat, and saved as the conversation's next turn."""
+    b = _own_build(build_id)
+    if not b:
+        return jsonify({"error": "Not found"}), 404
+    if b["status"] not in ("interrupted", "error"):
+        return jsonify({"error": "This build is %s - there is nothing to continue."
+                        % ("still running" if b["status"] == "generating" else "finished"),
+                        "status": b["status"]}), 409
+    if not isinstance(b["state"].get("plan"), dict):
+        return jsonify({"error": "This build stopped before it was planned - "
+                                 "send the request again."}), 409
+    account_credits, save_account = current_account()
+    apply_refill(account_credits)
+    save_account()
+    if account_credits["balance"] < CREDIT_COST_CHAT:
+        return jsonify({
+            "error": "Out of credits. They'll refill automatically, or "
+                     "upgrade to Pro in Settings for a bigger, faster pool.",
+            "credits": credits_view(account_credits),
+        }), 402
+    thread = THREADS.get(b["thread_id"] or "")
+    if thread and thread.get("owner_id") != current_owner_id():
+        thread = None
+    return streaming_response(_continue_stream(b, thread))
+
+
+def _continue_stream(b, thread):
+    """The Continue button's stream. The same recorder, the same save in
+    `finally`, the same continuation as a build that ran out of room
+    (sitebuilder.resume -> continue_file); the turn it leaves is a
+    finished build's or, if it stops again, another stopped one."""
+    owner = current_owner_id()
+    state = b["state"]
+    mode = state.get("mode")
+    usage: dict[str, Any] = {}
+    reply, kind, display = "", "error", None
+    try:
+        # Claimed in the table, so two presses (two tabs) cannot both run it.
+        if not db.build_claim(b["id"], now_iso()):
+            reply, kind = "[This build is already being continued, or it has finished.]", "notice"
+            yield stream_event({"event": "reply", "kind": kind})
+            yield reply
+            return
+        llm = _builder_llm(usage, use_gemma=state.get("provider") == "google")
+        partial = state.get("partial")
+        done = [n for n in state.get("done") or [] if n in b["files"]]
+        if mode in ("revise", "revise_premium"):
+            # The prompt for a file shows the others as they stand and the
+            # file itself as it WAS - so the half-written one goes back
+            # to the project's version while it is finished.
+            site = db.site_get(b["site_id"]) if b.get("site_id") else None
+            files = dict(b["files"])
+            if partial:
+                files[partial] = ((site or {}).get("files") or {}).get(partial, "")
+            site_id = b["site_id"] or uuid.uuid4().hex[:16]
+        else:
+            files = {n: b["files"][n] for n in done}
+            site_id = uuid.uuid4().hex[:16]
+        rec = _BuildRecorder(b["id"], files=b["files"], state=dict(state, done=done))
+        resume_state = dict(state, files=files, done=list(done),
+                            partial=[partial, b["files"].get(partial, "")] if partial else None)
+        project = yield from _record_build(
+            rec, _drive(sitebuilder.resume(resume_state, llm), rec),
+            owner, b["thread_id"], site_id, create=False)
+        saved = db.site_get(site_id)
+        display = {"kind": "site", "id": site_id, "name": project["name"],
+                   "slug": project["plan"]["slug"], "version": saved["version"],
+                   "files": list(project["files"].keys())}
+        revised = (project.get("touched") or []) if mode in ("revise", "revise_premium") else None
+        reply, kind = _site_reply_text(project, revised), "text"
+        usage["eval_count"] = usage.get("tokens", 0)
+        yield reply
+        yield stream_event({"tool": "build-saved", "status": "done",
+                            "label": "Saved the project", "display": display})
+    except GeneratorExit:
+        reply, kind = _partial_site_text(db.build_get(b["id"])), "error"
+        display = {"kind": "build", "id": b["id"]}
+        raise
+    except Exception as e:                              # noqa: BLE001
+        app.logger.warning("[builds] continuing %s failed: %s", b["id"], e)
+        display = {"kind": "build", "id": b["id"]}
+        reply, kind = _partial_site_text(db.build_get(b["id"]), _stopped_build_why(e)), "error"
+        yield stream_event({"event": "reply", "kind": kind})
+        yield stream_event({"tool": "build-stopped", "status": "done",
+                            "label": "Saved the code written so far", "display": display})
+        yield reply
+    finally:
+        if reply and thread is not None:
+            if moderation.check_reply(reply):
+                reply, kind = moderation.REFUSAL_RESPONSE, "refusal"
+            charged, tokens = 0, 0
+            if kind == "text":
+                tokens = int(usage.get("eval_count") or 0) or max(1, len(reply) // 4)
+                try:
+                    charged = spend_credits(usage_based_cost(
+                        usage.get("eval_count"), thread.get("mode", DEFAULT_MODE)), tokens=tokens)
+                except Exception as e:                  # noqa: BLE001
+                    app.logger.warning("charge failed: %s", e)
+            with DATA_LOCK:
+                thread["messages"].append(_assistant_message(
+                    reply, state.get("provider") or "groq", state.get("model_name") or "",
+                    kind=kind, charged=charged or None, tokens=tokens or None,
+                    tool_displays=[display] if display else None))
+                thread["updated"] = now_iso()
+            save_thread(thread)
 
 
 @app.route("/api/sites", methods=["GET"])

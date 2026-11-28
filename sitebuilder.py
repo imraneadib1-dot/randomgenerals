@@ -218,6 +218,35 @@ def _unfence_continuation(text: str) -> str:
     return re.sub(r"\n(`{3,}|~{3,})\s*$", "", text)
 
 
+def join_continuation(so_far: str, more: str) -> str:
+    """so_far + more, minus whatever `more` repeats from the end of
+    so_far. Told to carry on where it stopped, a model often starts by
+    writing the last line again - or the last few - and gluing that on
+    as-is doubles a tag or a whole rule.
+
+    An overlap only counts when it is long enough to be a repeat rather
+    than a coincidence: 40 characters anywhere, or 12 when it begins at
+    the start of a line (the model restarting the line it was cut off
+    in). Closing tags recur all the time in markup; a short match of
+    "</div>" is the next tag, not a repeat, and must stay."""
+    more = _unfence_continuation(more)
+    if not so_far or not more:
+        return so_far + more
+    tail = so_far[-4000:]
+    probe = more[:12]
+    if len(probe) < 12:
+        return so_far + more
+    i = tail.find(probe)
+    while i != -1:
+        overlap = tail[i:]
+        if more.startswith(overlap):
+            at_line = i == 0 or tail[i - 1] == "\n"
+            if len(overlap) >= 40 or (at_line and len(overlap.strip()) >= 12):
+                return so_far + more[len(overlap):]
+        i = tail.find(probe, i + 1)
+    return so_far + more
+
+
 def _json_object(text: str) -> dict | None:
     text = _fenced(text) if "```" in (text or "") else (text or "")
     start = text.find("{")
@@ -596,10 +625,40 @@ class EmptyFileError(RuntimeError):
     """The model would not produce a usable file, even when asked again."""
 
 
-def _write(llm, name, label, messages, max_tokens, effort, small=False, min_chars=None):
+# How many times a file that ran out of room is continued before the
+# build stops as "interrupted". Each round is a whole max_tokens reply,
+# so three continuations is four replies - more than MAX_FILE_CHARS
+# holds - and a file still unfinished after that is a model looping,
+# not a long file. What it wrote is kept; Continue picks it up.
+MAX_CONTINUATIONS = 3
+CONTINUE_ASK = ("Continue the code exactly where you stopped. Output only the remaining "
+                "code, with no repetition and no explanation.")
+
+
+class CutOff(RuntimeError):
+    """A file was still unfinished after MAX_CONTINUATIONS continuations.
+    Raised so the build stops as interrupted (finish_reason 'length')
+    instead of carrying on with half a file as if it were whole."""
+
+    def __init__(self, name: str, body: str):
+        super().__init__("%s was still unfinished after %d continuations"
+                         % (name, MAX_CONTINUATIONS))
+        self.name = name
+        self.body = body
+
+
+def _write(llm, name, label, messages, max_tokens, effort, small=False, min_chars=None,
+           record=True):
     """One file, continued if the model ran out of room. Generator; returns text.
     `min_chars` overrides the size below which a reply counts as empty -
-    a handful of CSS rules added in review is short, and still real."""
+    a handful of CSS rules added in review is short, and still real.
+
+    With `record`, yields ("partial", name, body) after every reply so
+    the caller can save the file as it grows (app.py's build recorder),
+    and raises CutOff when continuing did not finish it. The review's
+    fixes pass record=False: what they write is a patch or a candidate
+    the review may reject, not the file - and a fix that runs short is
+    dropped by _fix_one, not a reason to stop the build."""
     floor = MIN_FILE_CHARS.get(name, 1) if min_chars is None else min_chars
     text, finish = yield from llm(name, label, messages, max_tokens, effort, small)
     body = _fenced(text)
@@ -620,11 +679,23 @@ def _write(llm, name, label, messages, max_tokens, effort, small=False, min_char
         body = _fenced(text)
         if len(body.strip()) < floor:
             raise EmptyFileError("The model did not write %s - try again in a minute." % name)
+    if record:
+        yield ("partial", name, body)
+    return (yield from continue_file(llm, name, label, messages, body, finish,
+                                     max_tokens, small, record))
+
+
+def continue_file(llm, name, label, messages, body, finish, max_tokens, small=False,
+                  record=True):
+    """Carry a file on while the model keeps running out of room. Also
+    how a stopped build resumes a file it was part-way through (finish
+    passed as "length"). Generator; returns the file.
+
+    Each round sends only the END of the file so far - the whole of it
+    would outgrow the per-minute budget within a couple of rounds - and
+    the reply is joined without whatever it repeats of that end."""
     rounds = 0
-    # No practical ceiling on a file: continue until it is finished. Each
-    # round sends only the END of the file so far - the whole of it would
-    # outgrow the per-minute budget within a couple of rounds.
-    while finish == "length" and rounds < 8:
+    while finish == "length" and rounds < MAX_CONTINUATIONS and len(body) < MAX_FILE_CHARS:
         rounds += 1
         tail = body[-9000:]
         more, finish = yield from llm(
@@ -632,10 +703,42 @@ def _write(llm, name, label, messages, max_tokens, effort, small=False, min_char
             messages[:1] + [messages[-1],
                             {"role": "assistant", "content": "```" + lang_of(name) + "\n"
                              + ("/* ...earlier part above... */\n" if len(body) > 9000 else "") + tail},
-                            {"role": "user", "content": "You stopped part-way. Continue EXACTLY where you stopped - no repetition, no fences, no commentary."}],
+                            {"role": "user", "content": CONTINUE_ASK}],
             max_tokens, "low", small)
-        body += _unfence_continuation(more)
+        body = join_continuation(body, more)
+        if record:
+            yield ("partial", name, body)
+    if record and finish == "length" and len(body) < MAX_FILE_CHARS:
+        raise CutOff(name, body)
     return body[:MAX_FILE_CHARS]
+
+
+def _write_steps(llm, steps, messages_for, files, done, partial, verb, past, post=None):
+    """Write each (name, effort, small, max_tokens) step not already in
+    `done`, in order, into `files`. Shared by every pipeline and by
+    resume(): `partial` is (name, body) of a file a stopped build was
+    part-way through, which is continued rather than started again.
+
+    Yields ("file", name, body) once a file is finished - the recorder
+    in app.py keeps `done` from those."""
+    for name, effort, small, size in steps:
+        if name in done:
+            continue
+        label = "%s %s" % (verb, name)
+        yield ("step", name, "start", label)
+        messages = messages_for(name)
+        if (partial and partial[0] == name
+                and len((partial[1] or "").strip()) >= MIN_FILE_CHARS.get(name, 1)):
+            body = yield from continue_file(llm, name, label + " (continuing)", messages,
+                                            partial[1], "length", size, small)
+        else:
+            body = yield from _write(llm, name, label, messages, size, effort, small)
+        if post:
+            body = post(name, body)
+        files[name] = body
+        done.append(name)
+        yield ("file", name, body)
+        yield ("step", name, "done", "%s %s (%.1f KB)" % (past, name, len(body) / 1024))
 
 
 def build(brief: str, photos: list[dict], credit: str, llm):
@@ -663,17 +766,21 @@ def build(brief: str, photos: list[dict], credit: str, llm):
     plan["kit"] = KIT
     yield ("step", "plan", "done", "Planned %s: %d sections, %s" % (
         plan["name"], len(plan["sections"]), ", ".join(f["name"] + " form" for f in plan["forms"])))
+    yield ("plan", plan, {})
+    return (yield from _build_rest(brief, plan, photos, {}, [], None, llm))
 
-    files: dict[str, str] = {}
-    for name, effort, small, size in (("index.html", "medium", False, 7000),
-                                      ("styles.css", "low", False, 6500),
-                                      ("script.js", "low", True, 3500),
-                                      ("app.py", "low", True, 4000)):
-        yield ("step", name, "start", "Writing " + name)
-        files[name] = yield from _write(llm, name, "Writing " + name,
-                                        _file_messages(name, brief, plan, photos, files),
-                                        size, effort, small)
-        yield ("step", name, "done", "Wrote %s (%.1f KB)" % (name, len(files[name]) / 1024))
+
+STANDARD_STEPS = (("index.html", "medium", False, 7000),
+                  ("styles.css", "low", False, 6500),
+                  ("script.js", "low", True, 3500),
+                  ("app.py", "low", True, 4000))
+
+
+def _build_rest(brief, plan, photos, files, done, partial, llm, touched=None):
+    """build() after the plan: the files, the review, the finishing touches."""
+    yield from _write_steps(llm, STANDARD_STEPS,
+                            lambda name: _file_messages(name, brief, plan, photos, files),
+                            files, done, partial, "Writing", "Wrote")
 
     fixed = yield from _review(llm, plan, files)
     files["index.html"] = _repair_html(files["index.html"], False, uses_kit(plan))
@@ -707,16 +814,22 @@ def revise(instruction: str, project: dict, photos: list[dict], llm):
     touched = [n for n in ["index.html", "styles.css", "script.js", "app.py"]
                if n in (decision.get("files") or [])] or ["index.html", "styles.css"]
     yield ("step", "plan", "done", decision.get("summary") or "Changing " + ", ".join(touched))
+    yield ("plan", plan, {"touched": touched})
+    return (yield from _revise_rest(instruction, plan, photos, files, [], None, llm, touched))
 
-    for name in ["index.html", "styles.css", "script.js", "app.py"]:
-        if name not in touched:
-            continue
-        yield ("step", name, "start", "Updating " + name)
-        files[name] = yield from _write(llm, name, "Updating " + name,
-                                        _file_messages(name, instruction, plan, photos, files, instruction),
-                                        6500 if name in ("index.html", "styles.css") else 4000,
-                                        "low", name in ("script.js", "app.py"))
-        yield ("step", name, "done", "Updated %s (%.1f KB)" % (name, len(files[name]) / 1024))
+
+def _revise_rest(instruction, plan, photos, files, done, partial, llm, touched=None):
+    """revise() after deciding what changes. `files` is the whole
+    project, the touched files still at their old version until each is
+    rewritten - the prompt for one shows the others as they stand."""
+    touched = touched or ["index.html", "styles.css"]
+    steps = [(n, "low", n in ("script.js", "app.py"),
+              6500 if n in ("index.html", "styles.css") else 4000)
+             for n in ["index.html", "styles.css", "script.js", "app.py"] if n in touched]
+    yield from _write_steps(
+        llm, steps,
+        lambda name: _file_messages(name, instruction, plan, photos, files, instruction),
+        files, done, partial, "Updating", "Updated")
 
     fixed = yield from _review(llm, plan, files)
     if "index.html" in files:
@@ -815,7 +928,7 @@ def _fix_one(llm, name, plan, files, problems, premium):
         if name in ("styles.css", "css/main.css"):
             more = yield from _write(llm, name, "Adding the missing styles",
                                      _css_additions_messages(name, plan, files, problems, premium),
-                                     4000, "low", False, min_chars=15)
+                                     4000, "low", False, min_chars=15, record=False)
             files[name] = before.rstrip() + "\n\n/* Added in review */\n" + more.strip() + "\n"
             return True
         if len(before) > REWRITE_LIMIT:
@@ -824,7 +937,7 @@ def _fix_one(llm, name, plan, files, problems, premium):
         messages = (_premium_fix_messages if premium else _fix_messages)(name, plan, files, problems)
         after = yield from _write(llm, name, "Fixing " + name, messages, 6500, "low",
                                   name.startswith(("js/core", "js/forms", "backend/"))
-                                  or name in ("script.js", "app.py"))
+                                  or name in ("script.js", "app.py"), record=False)
         if before and len(after) < 0.6 * len(before):
             log("rewrite of %s shrank %d -> %d chars; kept the original" % (name, len(before), len(after)))
             return False
@@ -1299,28 +1412,36 @@ def build_premium(brief: str, photos: list[dict], credit: str, research_notes: s
         plan["name"], len(plan["sections"]), len(plan["features"]),
         ", ".join("%s data" % d["name"] for d in plan["datasets"]) or "no datasets",
         ", plus a Rust/WASM module" if plan["needs_compute"] else ""))
+    yield ("plan", plan, {})
+    return (yield from _premium_rest(brief, plan, photos, {}, [], None, llm))
 
-    files: dict[str, str] = {}
-    steps = [("data/%s.json" % d["name"], "low", False, 4000) for d in plan["datasets"]]
+
+def _premium_steps(plan: dict) -> list:
+    steps = [("data/%s.json" % d["name"], "low", False, 4000) for d in plan.get("datasets") or []]
     steps += [("index.html", "medium", False, 7000), ("css/tokens.css", "low", False, 3000),
               ("css/main.css", "low", False, 7000), ("js/core.js", "low", True, 3500),
               ("js/ui.js", "low", True, 4500), ("js/forms.js", "low", True, 3500),
               ("js/app.js", "medium", False, 7000), ("backend/storage.py", "low", True, 4000),
               ("backend/app.py", "low", True, 5000)]
-    if plan["needs_compute"]:
+    if plan.get("needs_compute"):
         steps.append(("wasm/src/lib.rs", "medium", False, 5000))
-    for name, effort, small, size in steps:
-        yield ("step", name, "start", "Writing " + name)
-        body = yield from _write(llm, name, "Writing " + name,
-                                 _premium_file_messages(name, brief, plan, photos, files),
-                                 size, effort, small)
-        if name.endswith(".json"):
-            try:
-                body = json.dumps(json.loads(body), indent=2, ensure_ascii=False)
-            except ValueError:
-                pass                    # left as written; the review says why
-        files[name] = body
-        yield ("step", name, "done", "Wrote %s (%.1f KB)" % (name, len(body) / 1024))
+    return steps
+
+
+def _tidy_json(name: str, body: str) -> str:
+    if name.endswith(".json"):
+        try:
+            return json.dumps(json.loads(body), indent=2, ensure_ascii=False)
+        except ValueError:
+            pass                        # left as written; the review says why
+    return body
+
+
+def _premium_rest(brief, plan, photos, files, done, partial, llm, touched=None):
+    """build_premium() after the architecture."""
+    yield from _write_steps(llm, _premium_steps(plan),
+                            lambda name: _premium_file_messages(name, brief, plan, photos, files),
+                            files, done, partial, "Writing", "Wrote", _tidy_json)
 
     fixed = yield from _review_premium(llm, plan, files)
     add_safety(files)
@@ -1372,12 +1493,19 @@ def revise_premium(instruction: str, project: dict, photos: list[dict], llm):
     decision = _json_object(text) or {}
     touched = [n for n in writable if n in (decision.get("files") or [])] or ["index.html", "css/main.css"]
     yield ("step", "plan", "done", decision.get("summary") or "Changing " + ", ".join(touched))
-    for name in sorted(touched, key=_premium_order):
-        yield ("step", name, "start", "Updating " + name)
-        files[name] = yield from _write(llm, name, "Updating " + name,
-                                        _premium_file_messages(name, instruction, plan, photos, files, instruction),
-                                        7000, "low", name.startswith(("js/core", "js/forms", "backend/")))
-        yield ("step", name, "done", "Updated %s (%.1f KB)" % (name, len(files[name]) / 1024))
+    yield ("plan", plan, {"touched": touched})
+    return (yield from _revise_premium_rest(instruction, plan, photos, files, [], None, llm, touched))
+
+
+def _revise_premium_rest(instruction, plan, photos, files, done, partial, llm, touched=None):
+    """revise_premium() after deciding what changes."""
+    touched = touched or ["index.html", "css/main.css"]
+    steps = [(n, "low", n.startswith(("js/core", "js/forms", "backend/")), 7000)
+             for n in sorted(touched, key=_premium_order)]
+    yield from _write_steps(
+        llm, steps,
+        lambda name: _premium_file_messages(name, instruction, plan, photos, files, instruction),
+        files, done, partial, "Updating", "Updated")
     fixed = yield from _review_premium(llm, plan, files)
     add_safety(files)
     files.update(local_kit(plan, files, True))
@@ -1386,6 +1514,41 @@ def revise_premium(instruction: str, project: dict, photos: list[dict], llm):
     return {"name": plan["name"], "slug": plan["slug"], "plan": plan,
             "files": dict(sorted(files.items(), key=lambda kv: _premium_order(kv[0]))),
             "fixed": fixed, "touched": touched}
+
+
+# ---- picking a stopped build up again ------------------------------------
+# A build that stopped part-way (the connection closed, the model kept
+# running out of room, a provider gave up) has its plan, the files it
+# finished and the one it was writing saved by app.py. resume() carries
+# on from there with the same pipeline the build was running: finished
+# files are kept as they are, the half-written one is continued exactly
+# as a "length" stop is, and the rest are written as normal.
+_RESTS = {"build": _build_rest, "premium": _premium_rest,
+          "revise": _revise_rest, "revise_premium": _revise_premium_rest}
+
+
+def resume(state: dict, llm):
+    """Finish a stopped build. Generator with the same events and return
+    shape as build().
+
+    state = {"mode": "build"|"premium"|"revise"|"revise_premium",
+             "brief": what was asked, "plan": the plan, "photos": [...],
+             "files": the files to build on (for a revision, the whole
+                      project with the finished changes applied),
+             "done": [names finished], "partial": [name, body] or None,
+             "touched": [names a revision changes]}"""
+    rest = _RESTS.get(state.get("mode"))
+    plan = state.get("plan")
+    if rest is None or not isinstance(plan, dict):
+        raise ValueError("This build stopped before it was planned - send the request again.")
+    files = dict(state.get("files") or {})
+    done = list(state.get("done") or [])
+    partial = state.get("partial")
+    partial = tuple(partial) if partial and len(partial) == 2 else None
+    yield ("step", "plan", "done", "Picking up where it stopped (%d file%s already written)"
+           % (len(done), "" if len(done) == 1 else "s"))
+    return (yield from rest(state.get("brief") or "", plan, state.get("photos") or [],
+                            files, done, partial, llm, state.get("touched")))
 
 
 # =====================================================================

@@ -6,6 +6,7 @@ import { regenerateLast, sendImagePrompt } from "./image.js";
 import { explain, getJSON, postJSON } from "./api.js";
 import { StreamRenderer } from "./markdown.js";
 import { renderSiteCard } from "./sites.js";
+import { backupBuild, renderBuildCard } from "./builds.js";
 import { toast } from "./toast.js";
 import { addMessage, addMessageActions, renderContent, renderMsgAttachments, renderReceipt, renderSourceChips } from "./message.js";
 import { loadThreadList } from "./sidebar.js";
@@ -97,6 +98,8 @@ export function renderToolDisplay(msgEl, d) {
     msgEl.appendChild(img);
   } else if (d.kind === "site") {
     renderSiteCard(msgEl, d);
+  } else if (d.kind === "build") {
+    renderBuildCard(msgEl, d);
   } else if (d.kind === "model3d" && d.job_id) {
     renderModel3dCard(msgEl, d.job_id);
   } else if (d.kind === "page" && d.url) {
@@ -135,11 +138,16 @@ export function renderToolDisplay(msgEl, d) {
   }
 }
 
-/* Everything that arrives between U+001E separators lands here. Three
+/* Everything that arrives between U+001E separators lands here. Four
    shapes share the channel (see stream_event() in app.py): tool
-   progress, "this reply is an error/refusal, not an answer", and "the
-   fast channel is busy, retrying in N seconds". */
+   progress, "this reply is an error/refusal, not an answer", "the
+   fast channel is busy, retrying in N seconds", and a website build's
+   files as they are written (kept in this browser - see builds.js). */
 export function handleStreamEvent(msgEl, bubble, evt) {
+  if (evt.event === "build") {
+    backupBuild(evt);
+    return;
+  }
   if (evt.event === "reply") {
     // Recorded on the element so the code that runs after the stream
     // can withhold Copy / Save / Regenerate from a sentence the server
@@ -274,8 +282,9 @@ export async function consumeStream(res, bubble) {
         /* a malformed event is not worth breaking the reply over */
       }
       // A "wait" event is the one kind that should leave the thinking
-      // indicator up - it is what the indicator is now reporting on.
-      if (evt && evt.event !== "wait") clearThinking(bubble);
+      // indicator up - it is what the indicator is now reporting on. A
+      // build's file backup is not shown at all, so it leaves it too.
+      if (evt && evt.event !== "wait" && evt.event !== "build") clearThinking(bubble);
       if (evt) handleStreamEvent(msgEl, bubble, evt);
       buf = buf.slice(end + 1);
     }
