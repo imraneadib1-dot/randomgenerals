@@ -10343,7 +10343,7 @@ def _continue_stream(b, thread):
 # =====================================================================
 ACTIVE_WORKSPACES: set[str] = set()
 ACTIVE_WORKSPACES_LOCK = threading.Lock()
-WORKSPACE_MAX_RUNS = int(os.environ.get("WORKSPACE_MAX_RUNS") or 3)   # at once, whole server
+WORKSPACE_MAX_RUNS = int(os.environ.get("WORKSPACE_MAX_RUNS") or 4)   # at once, whole server; the rest queue
 
 
 def _agent_model(agent: str) -> tuple[str, str] | None:
@@ -10460,39 +10460,100 @@ def _workspace_run(ws_id: str, owner: str, kind: str, args: dict) -> None:
         finally:
             with ACTIVE_WORKSPACES_LOCK:
                 ACTIVE_WORKSPACES.discard(ws_id)
+            _workspace_dispatch()          # the next in line takes this slot
 
 
-def _workspace_start(ws_id: str, owner: str, kind: str, args: dict | None = None) -> str | None:
-    """Start a run in the background. -> None, or why it cannot start."""
-    with ACTIVE_WORKSPACES_LOCK:
-        if ws_id in ACTIVE_WORKSPACES:
-            return "This workspace is already running."
-        if len(ACTIVE_WORKSPACES) >= WORKSPACE_MAX_RUNS:
-            return "The builders are all busy right now - try again in a few minutes."
-        ACTIVE_WORKSPACES.add(ws_id)
-    threading.Thread(target=_workspace_run, args=(ws_id, owner, kind, args or {}),
-                     name="workspace-" + ws_id, daemon=True).start()
-    return None
+# EVERYONE AT ONCE. A run is never refused for being one too many: it
+# joins a line (state "queued", saved in the table, so a restart keeps
+# it) and the dispatcher starts the oldest ones whenever a slot is free -
+# when a run finishes, when one is queued, and once shortly after boot.
+# WORKSPACE_MAX_RUNS is how many run at the same time; the real ceiling
+# is the model providers' per-minute budgets, which every run shares and
+# _builder_llm waits out. WORKSPACE_PER_USER keeps one person from taking
+# every slot.
+WORKSPACE_PER_USER = int(os.environ.get("WORKSPACE_PER_USER") or 1)
+_DISPATCH_LOCK = threading.Lock()
 
 
-def _own_workspace(ws_id):
+def _workspace_dispatch() -> None:
+    """Start queued runs while there are free slots, oldest first."""
+    with _DISPATCH_LOCK:
+        while True:
+            with ACTIVE_WORKSPACES_LOCK:
+                free = WORKSPACE_MAX_RUNS - len(ACTIVE_WORKSPACES)
+            nxt = db.workspaces_queued(1) if free > 0 else []
+            if not nxt:
+                return
+            job = nxt[0]
+            with ACTIVE_WORKSPACES_LOCK:
+                ACTIVE_WORKSPACES.add(job["id"])
+            if not db.workspace_claim(job["id"], now_iso()):
+                with ACTIVE_WORKSPACES_LOCK:
+                    ACTIVE_WORKSPACES.discard(job["id"])
+                continue
+            q = job["queued"]
+            threading.Thread(target=_workspace_run,
+                             args=(job["id"], job["owner_id"], q.get("kind") or "build", q.get("args") or {}),
+                             name="workspace-" + job["id"], daemon=True).start()
+
+
+def _workspace_start(ws_id: str, owner: str, kind: str, args: dict | None = None) -> int:
+    """Put a run in the line and start what can start. -> its place in
+    the line (0 when it started straight away)."""
     ws = db.workspace_get(ws_id)
-    if not ws or ws["owner_id"] != current_owner_id():
-        return None
-    # A run the server lost (a restart mid-build) is over, and says so.
-    if ws["state"] == "running":
+    p = ws["project"]
+    p["state"] = "queued"
+    p["queued"] = {"kind": kind, "args": args or {}}
+    db.workspace_save(ws_id, p, now_iso())
+    db.workspace_event_add(ws_id, {"type": "run", "state": "queued"}, now_iso())
+    _workspace_dispatch()
+    return db.workspace_queue_position(ws_id)
+
+
+_dispatch_kicked = False
+
+
+@app.before_request
+def _workspace_kick_once():
+    """After a restart, the line starts moving without waiting for someone
+    to finish or join it."""
+    global _dispatch_kicked
+    if not _dispatch_kicked:
+        _dispatch_kicked = True
+        threading.Timer(3.0, _workspace_dispatch).start()
+
+
+def _settle_workspace(ws):
+    """A run the server lost (a restart mid-build) is over, and says so."""
+    if ws and ws["state"] == "running":
         with ACTIVE_WORKSPACES_LOCK:
-            running = ws_id in ACTIVE_WORKSPACES
+            running = ws["id"] in ACTIVE_WORKSPACES
         if not running:
             p = ws["project"]
             p["state"] = ws["state"] = "interrupted"
             for agent, status in (p.get("status") or {}).items():
                 if status == "working":
                     p["status"][agent] = "error"
-            db.workspace_save(ws_id, p, now_iso())
-            db.workspace_event_add(ws_id, {"type": "run", "state": "interrupted",
-                                           "summary": "The server restarted during the run."}, now_iso())
+            db.workspace_save(ws["id"], p, now_iso())
+            db.workspace_event_add(ws["id"], {"type": "run", "state": "interrupted",
+                                              "summary": "The server restarted during the run."}, now_iso())
     return ws
+
+
+def _workspace_busy(owner: str) -> bool:
+    """Whether this person already has WORKSPACE_PER_USER runs going or
+    waiting - lost runs settled first, so a restart cannot lock anyone out."""
+    for w in db.workspaces_for(owner, limit=20):
+        if w["state"] == "running":
+            _settle_workspace(db.workspace_get(w["id"]))
+    return db.workspaces_busy_for(owner) >= WORKSPACE_PER_USER
+
+
+def _own_workspace(ws_id):
+    ws = db.workspace_get(ws_id)
+    if not ws or ws["owner_id"] != current_owner_id():
+        return None
+    return _settle_workspace(ws)
 
 
 def _workspace_view(ws) -> dict:
@@ -10503,7 +10564,8 @@ def _workspace_view(ws) -> dict:
             "contract_version": p.get("contract_version") or 0, "status": p.get("status") or {},
             "usage": p.get("usage") or {}, "issues": p.get("issues") or [],
             "human_edits": p.get("human_edits") or {}, "log": (p.get("log") or [])[-50:],
-            "last_event": db.workspace_last_event(ws["id"]), "updated": ws["updated"]}
+            "last_event": db.workspace_last_event(ws["id"]), "updated": ws["updated"],
+            "queue_position": db.workspace_queue_position(ws["id"])}
 
 
 def _workspace_credit_check():
@@ -10542,13 +10604,14 @@ def workspaces_route():
     if refused:
         return refused
     owner = current_owner_id()
+    if _workspace_busy(owner):
+        return jsonify({"error": "You already have a build going - it has to finish before "
+                                 "the next one starts."}), 409
     ws_id = uuid.uuid4().hex[:16]
     project = agent_orc.Project(text)
     db.workspace_create(ws_id, owner, text[:60], text, project.to_dict(), now_iso())
-    why = _workspace_start(ws_id, owner, "build")
-    if why:
-        return jsonify({"error": why, "id": ws_id}), 503
-    return jsonify({"id": ws_id, "url": "/workspace/" + ws_id})
+    position = _workspace_start(ws_id, owner, "build")
+    return jsonify({"id": ws_id, "url": "/workspace/" + ws_id, "queue_position": position})
 
 
 @app.route("/api/workspaces/<ws_id>", methods=["GET"])
@@ -10570,8 +10633,12 @@ def workspace_events_route(ws_id):
         after = max(0, int(request.args.get("after") or 0))
     except ValueError:
         after = 0
-    return jsonify({"events": db.workspace_events_after(ws_id, after),
-                    "state": db.workspace_get(ws_id)["state"]})
+    state = db.workspace_get(ws_id)["state"]
+    if state == "queued":
+        _workspace_dispatch()           # cheap, and keeps the line moving after a restart
+        state = db.workspace_get(ws_id)["state"]
+    return jsonify({"events": db.workspace_events_after(ws_id, after), "state": state,
+                    "queue_position": db.workspace_queue_position(ws_id)})
 
 
 @app.route("/api/workspaces/<ws_id>/files", methods=["PUT"])
@@ -10582,7 +10649,7 @@ def workspace_edit_file(ws_id):
     ws = _own_workspace(ws_id)
     if not ws:
         return jsonify({"error": "Not found"}), 404
-    if ws["state"] == "running":
+    if ws["state"] in ("running", "queued"):
         return jsonify({"error": "Wait for the agents to finish before editing."}), 409
     payload = request.get_json(force=True, silent=True) or {}
     path, body = str(payload.get("path") or ""), payload.get("body")
@@ -10609,8 +10676,10 @@ def workspace_revise(ws_id):
     ws = _own_workspace(ws_id)
     if not ws:
         return jsonify({"error": "Not found"}), 404
-    if ws["state"] == "running":
+    if ws["state"] in ("running", "queued"):
         return jsonify({"error": "The agents are still working."}), 409
+    if _workspace_busy(ws["owner_id"]):
+        return jsonify({"error": "You already have a build going - it has to finish first."}), 409
     payload = request.get_json(force=True, silent=True) or {}
     path = str(payload.get("path") or "")
     instruction = str(payload.get("instruction") or "").strip()[:2000]
@@ -10628,11 +10697,9 @@ def workspace_revise(ws_id):
     refused = _workspace_credit_check()
     if refused:
         return refused
-    why = _workspace_start(ws_id, ws["owner_id"], "revise",
-                           {"agent": agent, "path": path, "instruction": instruction})
-    if why:
-        return jsonify({"error": why}), 409
-    return jsonify({"ok": True})
+    position = _workspace_start(ws_id, ws["owner_id"], "revise",
+                                {"agent": agent, "path": path, "instruction": instruction})
+    return jsonify({"ok": True, "queue_position": position})
 
 
 @app.route("/api/workspaces/<ws_id>/zip", methods=["GET"])

@@ -2902,6 +2902,44 @@ def workspace_events_after(ws_id, after_id, limit=500):
     return [dict(json.loads(r["data_json"]), id=r["id"]) for r in rows]
 
 
+def workspaces_queued(limit):
+    """The oldest queued workspaces first - the line runs in order."""
+    if limit <= 0:
+        return []
+    rows = _connect().execute(
+        "SELECT id, owner_id, project_json FROM workspaces WHERE state = 'queued' "
+        "ORDER BY updated, id LIMIT ?", (int(limit),)).fetchall()
+    return [{"id": r["id"], "owner_id": r["owner_id"],
+             "queued": (json.loads(r["project_json"] or "{}").get("queued") or {})} for r in rows]
+
+
+def workspace_claim(ws_id, now):
+    """queued -> running, once: False when someone else claimed it first."""
+    conn = _connect()
+    with _lock:
+        cur = conn.execute("UPDATE workspaces SET state = 'running', updated = ? "
+                           "WHERE id = ? AND state = 'queued'", (now, ws_id))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def workspace_queue_position(ws_id):
+    """1 for the next in line; 0 when it is not queued."""
+    row = _connect().execute("SELECT state, updated FROM workspaces WHERE id = ?", (ws_id,)).fetchone()
+    if not row or row["state"] != "queued":
+        return 0
+    return int(_connect().execute(
+        "SELECT COUNT(*) FROM workspaces WHERE state = 'queued' AND (updated < ? OR "
+        "(updated = ? AND id <= ?))", (row["updated"], row["updated"], ws_id)).fetchone()[0])
+
+
+def workspaces_busy_for(owner_id):
+    """How many of a person's workspaces are running or waiting to."""
+    return int(_connect().execute(
+        "SELECT COUNT(*) FROM workspaces WHERE owner_id = ? AND state IN ('running', 'queued')",
+        (owner_id,)).fetchone()[0])
+
+
 def workspace_last_event(ws_id):
     row = _connect().execute("SELECT MAX(id) FROM workspace_events WHERE workspace_id = ?",
                              (ws_id,)).fetchone()

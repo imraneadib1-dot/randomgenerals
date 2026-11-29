@@ -182,7 +182,9 @@
     if (tab === "preview") renderPreview();
   }
 
-  const running = () => S.view && S.view.state === "running";
+  // Waiting in line counts as running: nothing may be edited or asked
+  // until the run is over.
+  const running = () => S.view && ["running", "queued", "new"].includes(S.view.state);
 
   /* ---- drawing what the server says --------------------------------- */
   function render() {
@@ -190,8 +192,10 @@
     refs.title.textContent = v.title || "Workspace";
     document.title = (v.title || "Workspace") + " — Agent workspace";
     refs.state.className = "state " + v.state;
-    refs.state.textContent = { running: "agents working", done: "done", done_with_issues: "done, with issues",
-      failed: "failed", interrupted: "interrupted", new: "starting" }[v.state] || v.state;
+    refs.state.textContent = v.state === "queued"
+      ? (v.queue_position ? `in line · #${v.queue_position}` : "in line")
+      : { running: "agents working", done: "done", done_with_issues: "done, with issues",
+        failed: "failed", interrupted: "interrupted", new: "starting" }[v.state] || v.state;
     // Opened before any file existed: show the page as soon as it does.
     if (!S.active && S.monaco) {
       const first = ["index.html", "backend/app.py"].find((p) => v.files[p]);
@@ -505,15 +509,24 @@
 
   /* ---- live progress ---------------------------------------------------- */
   let refreshTimer = null;
-  function refreshSoon() {
-    if (refreshTimer) return;
+  /* Files arrive in bursts while agents work, so a refresh waits a
+     moment to take several at once - except the last one: a run that has
+     finished is shown finished WITH its final files, never a moment
+     before them. */
+  function refreshSoon(now) {
+    if (refreshTimer) {
+      if (!now) return;
+      clearTimeout(refreshTimer);
+    }
     refreshTimer = setTimeout(async () => {
       refreshTimer = null;
       try {
-        S.view = await api("GET", "/api/workspaces/" + WS);
+        const fresh = await api("GET", "/api/workspaces/" + WS);
+        fresh.queue_position = fresh.queue_position || 0;
+        S.view = fresh;
         render();
       } catch (_) { /* the next poll tries again */ }
-    }, 1200);
+    }, now ? 0 : 1200);
   }
 
   function apply(e) {
@@ -542,6 +555,7 @@
       case "run":
         v.state = e.state;
         if (e.summary) S.summary = e.summary;
+        else if (e.state === "running") S.summary = "";
         break;
       case "charge":
         S.summary = (S.summary ? S.summary + " " : "") + `Used ${e.credits} credit${e.credits === 1 ? "" : "s"}.`;
@@ -549,7 +563,9 @@
       default:
         break;
     }
-    if (["file", "contract", "run", "review"].includes(e.type)) refreshSoon();
+    const finished = e.type === "run" && !["running", "queued", "new"].includes(e.state);
+    if (finished) v.state = "running";        // shown as done once its files are in (refreshSoon)
+    if (["file", "contract", "run", "review"].includes(e.type)) refreshSoon(finished);
   }
 
   async function poll() {
@@ -565,10 +581,17 @@
           continue;
         }
         data.events.forEach(apply);
-        if (data.events.length) render();
-        if (!["running", "new"].includes(data.state) && !data.events.length) {
-          S.view.state = data.state;
-          refreshSoon();
+        const moved = data.queue_position !== S.view.queue_position || data.state !== S.view.state;
+        S.view.queue_position = data.queue_position;
+        if (data.state === "queued") {
+          S.view.state = "queued";
+          S.summary = data.queue_position > 1
+            ? `Lots of people are building right now - you're #${data.queue_position} in line. It starts by itself; you can close this tab.`
+            : "You're next - it starts as soon as a build finishes.";
+        }
+        if (data.events.length || moved) render();
+        if (!["running", "new", "queued"].includes(data.state) && !data.events.length) {
+          refreshSoon(true);                  // its final state comes with its final files
           break;
         }
         await new Promise((r) => setTimeout(r, data.events.length ? 600 : 1000));
@@ -610,7 +633,7 @@
       refs.emptyEditor.textContent = e.message + " Reload to try again.";
     }
     if (first) openFile(first);
-    if (running() || S.view.state === "new") poll();
+    if (running()) poll();
   }
 
   if (WS) workspace();
