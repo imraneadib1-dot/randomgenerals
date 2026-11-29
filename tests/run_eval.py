@@ -68,6 +68,9 @@ def build_one(site: dict, appmod, orc, team, site_check) -> dict:
         error = "%s: %s" % (type(e).__name__, e)
     seconds = round(time.time() - t0, 1)
     findings = site_check.check_project(project.files)
+    if hasattr(site_check, "spec_issues"):                 # the page against the plan, too
+        findings += [{"code": i["code"], "message": i["issue"], "where": "", "file": i["path"]}
+                     for i in site_check.spec_issues(project.files, project.contract)]
     found = {f["code"] for f in findings}
     usage = project.usage
     return {

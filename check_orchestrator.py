@@ -414,6 +414,20 @@ check("a continuation that is not code is asked again, not joined in",
       agent_team.write_file(ctx, "index.html", msgs), "<html><body><nav class=\"site-navigation\"></nav></body></html>")
 check("...and continuations are not offered the change protocol",
       agent_team.CHANGE_PROTOCOL in ctx.asked[1][0]["content"], False)
+ctx = FakeCtx([("```html\n<!doctype html><html><head><title>Atlas Bakery</title>", "length"),
+               ("<!doctype html><html><head><title>Adventure Tours</title></head><body></body></html>", "stop"),
+               ("</head><body><h1>Atlas Bakery</h1></body></html>", "stop")])
+check("a continuation that starts a NEW page is refused, and asked again",
+      agent_team.write_file(ctx, "index.html", msgs).count("<title>"), 1)
+ctx = FakeCtx([("```html\n<!doctype html><html><head><title>Atlas Bakery</title>", "length"),
+               ("<html><head><title>Adventure Tours</title>", "stop"), ("<!doctype html><html>", "stop")])
+try:
+    agent_team.write_file(ctx, "index.html", msgs)
+    got = "saved"
+except RuntimeError:
+    got = "failed (and the orchestrator retries)"
+check("...twice: the attempt fails rather than saving two pages in one", got,
+      "failed (and the orchestrator retries)")
 check("the prompts are read from prompts/*.md",
       all(agent_team.load_prompt(n).startswith("Reasoning:") for n in ("planner", "builder", "backend", "reviewer")),
       True)

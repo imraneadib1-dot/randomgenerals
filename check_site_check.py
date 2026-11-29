@@ -66,6 +66,20 @@ check("a section holding only an image is not empty",
 f = check_page(cases["broken_anchor"])[0]
 check("a finding says what to do and where", ("#prices" in f["message"], "prices" in f["where"]), (True, True))
 
+print("== caught in a live run ==")
+glued = GOOD.replace("</body></html>", "") + "<!doctype html><html><head><title>Adventure Tours</title></head><body><h2>Tours</h2></body></html>"
+check("two documents glued into one file are found", "duplicate_document" in codes(glued), True)
+from validators.site_check import as_issues                 # noqa: E402
+spec = {"spec": {"brand": "Atlas Bakery", "sections": [{"id": "menu"}, {"id": "contact"}, {"id": "visit"}]}}
+found = {i["code"]: i for i in as_issues({"index.html": GOOD}, spec)}
+check("a planned section missing from the page is found", "#visit" in found.get("missing_section", {}).get("issue", ""), True)
+check("...as an edit", found["missing_section"]["fix"], "edit")
+wrong = {i["code"]: i for i in as_issues({"index.html": GOOD.replace("Atlas", "Adventure")},
+                                         {"spec": {"brand": "Atlas Bakery", "sections": []}})}
+check("a page that never names the brand goes back to be rewritten", wrong.get("brand_missing", {}).get("fix"), "rewrite")
+check("two documents go back to be rewritten", {i["code"]: i["fix"] for i in as_issues({"index.html": glued})}
+      .get("duplicate_document"), "rewrite")
+
 print()
 if FAILED:
     print("%d FAILED" % len(FAILED))

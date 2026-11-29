@@ -140,7 +140,7 @@ def write_file(ctx, name: str, messages: list[dict], max_tokens: int = 7000,
                                      + sitebuilder.lang_of(name) + "\n" + body[-9000:]},
                                     {"role": "user", "content": sitebuilder.CONTINUE_ASK}],
                                    max_tokens, "low", "%s (part %d)" % (name, parts + 1))
-            if not _not_code(more):
+            if not _not_code(more) and not _restarts_document(name, body, more):
                 break
             if attempt == 2:
                 # Better a failed attempt (the orchestrator retries the
@@ -150,6 +150,17 @@ def write_file(ctx, name: str, messages: list[dict], max_tokens: int = 7000,
     if len(body.strip()) < 40:
         raise RuntimeError("the model did not write %s" % name)
     return body
+
+
+def _restarts_document(name: str, so_far: str, more: str) -> bool:
+    """A page's continuation that begins a NEW page. In a live run the
+    continuation went to a model whose request had been trimmed to fit a
+    free per-minute budget - the trimmed part was the plan - and it wrote
+    a whole site for "Adventure Tours" after the bakery's <head>."""
+    if not name.endswith(".html"):
+        return False
+    starts = re.compile(r"<!doctype|<html[\s>]|<head[\s>]|<title[\s>]", re.I)
+    return bool(starts.search(so_far or "") and starts.search(more or ""))
 
 
 def _not_code(text: str) -> bool:

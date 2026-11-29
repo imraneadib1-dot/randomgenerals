@@ -157,6 +157,14 @@ def check_page(html: str, name: str = "index.html") -> list[dict]:
         out.append({"code": "lorem_ipsum", "message": "Placeholder Latin (lorem ipsum) is left in. Write "
                                                        "real copy.", "where": (html or "")[max(0, m.start() - 40):m.end() + 40]})
         break
+    # Two documents glued into one file (a continuation that started a new
+    # page): no edit fixes that - the page is written again.
+    doubled = [t for t in ("html", "head", "body", "title")
+               if len(re.findall(r"<%s[\s>]" % t, html or "", re.I)) > 1]
+    if doubled:
+        out.append({"code": "duplicate_document", "message": "The file holds more than one page (%s appear "
+                                                             "twice) - it must be ONE document. Write it again."
+                    % ", ".join("<%s>" % t for t in doubled), "where": ""})
     if not p.viewport:
         out.append({"code": "missing_viewport", "message": "There is no <meta name=\"viewport\" "
                                                             "content=\"width=device-width, initial-scale=1\"> in <head>, "
@@ -182,11 +190,43 @@ def check_project(files: dict[str, str]) -> list[dict]:
 
 CODES = ["broken_anchor", "head_in_body", "missing_alt", "duplicate_id", "repeated_word", "empty_section",
          "lorem_ipsum", "missing_viewport", "empty_heading", "empty_link", "asset_unresolved", "no_h1",
-         "multiple_h1", "unparseable"]
+         "multiple_h1", "unparseable", "duplicate_document", "missing_section", "brand_missing"]
 
 
 def as_issues(files: dict[str, str], contract: dict | None = None) -> list[dict]:
     """check_project in the orchestrator's issue shape - what the website
     agents' reviewer is handed (agents/orchestrator.py extra_checks)."""
-    return [{"path": f["file"], "issue": f["message"], "code": f["code"], "where": f["where"]}
-            for f in check_project(files)]
+    out = [{"path": f["file"], "issue": f["message"], "code": f["code"], "where": f["where"],
+            "fix": "rewrite" if f["code"] in REWRITE else "edit"}
+           for f in check_project(files)]
+    out += spec_issues(files, contract or {})
+    return out
+
+
+# Findings no find/replace can fix: the page goes back to the builder.
+REWRITE = {"duplicate_document", "unparseable"}
+
+
+def spec_issues(files: dict[str, str], contract: dict) -> list[dict]:
+    """The page against the planner's spec: every planned section is
+    there (by its id), and the brand is named. What caught a page that
+    had turned into a different business's site half-way."""
+    spec = (contract or {}).get("spec") or {}
+    out = []
+    for name, html in files.items():
+        if not name.endswith(".html") or name.startswith(("backend/", "contract/")):
+            continue
+        ids = set(re.findall(r"""\bid\s*=\s*["']([^"']+)["']""", html or ""))
+        missing = [s.get("id") for s in spec.get("sections") or []
+                   if isinstance(s, dict) and s.get("id") and s["id"] not in ids]
+        if missing:
+            out.append({"path": name, "code": "missing_section", "fix": "edit", "where": "",
+                        "issue": "The plan's section%s %s %s missing - add %s with id=\"...\" as the spec says."
+                                 % ("s" if len(missing) > 1 else "", ", ".join("#" + m for m in missing),
+                                    "are" if len(missing) > 1 else "is", "them" if len(missing) > 1 else "it")})
+        brand = str(spec.get("brand") or "").strip()
+        if brand and brand.lower() not in (html or "").lower():
+            out.append({"path": name, "code": "brand_missing", "fix": "rewrite", "where": "",
+                        "issue": "The page never names %s - it may have been written for another business. "
+                                 "Write it again from the spec." % brand})
+    return out
