@@ -227,18 +227,21 @@ Environment=APP_DEBUG=0
 # gunicorn, not app.py. Flask's built-in server is single-process and
 # explicitly not for public traffic - app.py's own __main__ block says so.
 #
-# One worker, several threads, and a long timeout. db.py holds a single
+# One worker, several threads, and a 90s timeout. db.py holds a single
 # module-level SQLite connection that is thread-safe within one process
 # but would become one connection per process if workers scaled; a
 # streamed reply spends its life waiting on the model rather than on
-# CPU, so threads suit it; and gunicorn's 30s default would cut off any
-# answer still being written.
+# CPU, so threads suit it. The gthread worker's main loop reports in
+# every second whatever its request threads are doing, so --timeout does
+# NOT limit how long a reply streams - it only decides how soon a FROZEN
+# worker is replaced. It was 300: a live freeze took the site down for
+# five and a half minutes before anything noticed.
 ExecStart=$APP_DIR/.venv/bin/gunicorn app:app \\
   --bind 127.0.0.1:$PORT \\
   --worker-class gthread \\
   --workers 1 \\
   --threads 8 \\
-  --timeout 300 \\
+  --timeout 90 \\
   --access-logfile - \\
   --error-logfile -
 

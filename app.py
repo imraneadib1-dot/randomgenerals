@@ -51,6 +51,20 @@ faulthandler.enable()
 if hasattr(signal, "SIGUSR2"):
     faulthandler.register(signal.SIGUSR2, all_threads=True, chain=False)
 
+
+def _freeze_watchdog():
+    """Every 15s, push back faulthandler's 45-second alarm. The alarm is a
+    C thread that needs no GIL, so when the process freezes inside one
+    long C call (the second live freeze looked exactly like that), this
+    loop stops pushing it back and the alarm writes every thread's stack
+    to the journal - by itself, with nobody there to catch it."""
+    while True:
+        faulthandler.dump_traceback_later(45, repeat=False, exit=False)
+        time.sleep(15)
+
+
+threading.Thread(target=_freeze_watchdog, name="freeze-watchdog", daemon=True).start()
+
 import db  # noqa: E402  SQLite persistence - see db.py for the schema and why
 import websearch  # noqa: E402  keyless web search - see websearch.py
 import searchdb  # noqa: E402  our own crawled index - see searchdb.py
