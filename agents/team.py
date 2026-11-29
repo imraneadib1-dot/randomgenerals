@@ -300,7 +300,19 @@ class Backend(_Builder):
 Rules:
 - backend/app.py defines `app = Flask(__name__)` at module level and ends with `if __name__ == "__main__":` starting it on PORT from the environment (default 8000).
 - It is run as `python backend/app.py`: import sibling modules directly (`from storage import save_message`), never with a relative import (`from .storage`).
-- It also serves the frontend: GET / returns index.html and other files are served from the project root (one level above backend/), but never backend/ or contract/ files.
+- It also serves the frontend, with EXACTLY this (send_from_directory already refuses ../ and works on Windows; do not add os.path.normpath or your own path handling):
+    ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    @app.get("/")
+    def index():
+        return send_from_directory(ROOT, "index.html")
+
+    @app.get("/<path:name>")
+    def static_file(name):
+        # The site's own files only - never the server code or the contract.
+        if name.split("/")[0] in ("backend", "contract") or name.startswith("."):
+            abort(404)
+        return send_from_directory(ROOT, name)
 - Persistence in SQLite at STORAGE_DIR (env, default backend/data), tables created at import time or on first use, parameterised queries only.
 - Read JSON bodies with request.get_json(silent=True); return JSON errors as the contract's errors say; add a simple per-IP rate limit on write endpoints and basic security headers.
 - Type hints and docstrings. Standard library + Flask only."""

@@ -306,6 +306,18 @@ check("pages under frontend/ are sent back to the architect",
 rel = {"backend/app.py": "from flask import Flask\nfrom .storage import save\napp = Flask(__name__)\n"}
 check("a relative import in the backend is a mismatch",
       any("relative import" in i["issue"] for i in orc.static_check(rel, contract())), True)
+leaky = {"backend/app.py": "import os\nfrom flask import Flask, send_from_directory\napp = Flask(__name__)\n"
+                            "@app.route('/<path:filename>')\ndef s(filename):\n"
+                            "    return send_from_directory(ROOT, os.path.normpath(filename))\n"}
+found = [i["issue"] for i in orc.static_check(leaky, contract())]
+check("normpath before send_from_directory is a mismatch (Windows 404s)", any("normpath" in i for i in found), True)
+check("a catch-all that serves backend/ is a mismatch", any("source" in i for i in found), True)
+safe = {"backend/app.py": "from flask import Flask, send_from_directory, abort\napp = Flask(__name__)\n"
+                          "@app.get('/<path:name>')\ndef s(name):\n"
+                          "    if name.split('/')[0] in ('backend', 'contract'): abort(404)\n"
+                          "    return send_from_directory(ROOT, name)\n"}
+check("the prescribed static route passes",
+      [i for i in orc.static_check(safe, contract()) if "normpath" in i["issue"] or "source" in i["issue"]], [])
 nested = ("fetch('/api/messages', {method: 'POST', body: JSON.stringify({\n"
           "  name: document.getElementById('name').value})});\nfetch('/api/messages');")
 check("a POST whose body has nested calls is still a POST",

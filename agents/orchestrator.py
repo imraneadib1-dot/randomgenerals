@@ -648,6 +648,22 @@ def static_check(files: dict[str, str], contract: dict) -> list[dict]:
     for path in owned:
         if path and path not in files:
             issues.append({"path": path, "issue": "%s is in the file tree but was never written." % path})
+    # Serving the site's files, as live runs got it wrong: normpath() turns
+    # css/styles.css into css\styles.css on Windows, which Flask refuses
+    # (every stylesheet and script 404ed); and a catch-all route that does
+    # not fence off backend/ and contract/ serves the server's own source.
+    for name, src in files.items():
+        if not (name.startswith("backend/") and name.endswith(".py")) or "<path:" not in (src or ""):
+            continue
+        if re.search(r"normpath\(", src) and "send_from_directory" in src:
+            issues.append({"path": name, "issue": "%s passes paths through os.path.normpath before "
+                                                  "send_from_directory - on Windows that makes css/styles.css "
+                                                  "into css\\styles.css and every asset 404s. Pass the path "
+                                                  "straight to send_from_directory (it already refuses ../)." % name})
+        if not ('"backend"' in src or "'backend'" in src) or not ('"contract"' in src or "'contract'" in src):
+            issues.append({"path": name, "issue": "%s serves any path under the project root but does not refuse "
+                                                  "backend/ and contract/ - GET /backend/app.py would return the "
+                                                  "server's source. Return 404 for those folders." % name})
     # The project runs as `python backend/app.py`, where a relative import
     # has no package to be relative to - a live run's backend never started.
     for name, src in files.items():
