@@ -185,7 +185,9 @@ _models_cache = {"at": 0.0, "models": None, "error": "",
 # account, and a per-user cap still lets a hundred signups spend a
 # hundred times it.
 # ----------------------------------------------------------------------
-DEFAULT_DAILY_USD = 1.00
+# $5: DeepSeek V4 Pro builds websites now (~$0.02 a build, so ~250 a day);
+# at $1 the builders would stop by mid-afternoon. OPENROUTER_DAILY_USD overrides.
+DEFAULT_DAILY_USD = 5.00
 
 
 def daily_limit():

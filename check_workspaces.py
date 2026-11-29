@@ -248,6 +248,18 @@ check("a failed build costs the person nothing", (charge["credits"], before - ba
 check("...though what it spent is still logged",
       sum(r["tokens_out"] for r in db.agent_usage_for(FAILWS)) > 0, True)
 
+# A run charged before failed runs were free: refunded once, at start.
+owner = db.workspace_get(FAILWS)["owner_id"]
+db.workspace_event_add(FAILWS, {"type": "run", "run": "old1", "state": "failed"}, appmod.now_iso())
+db.workspace_event_add(FAILWS, {"type": "charge", "run": "old1", "credits": 40}, appmod.now_iso())
+db.workspace_event_add(WS, {"type": "charge", "run": "fine1", "credits": 30}, appmod.now_iso())
+db.workspace_event_add(WS, {"type": "run", "run": "fine1", "state": "done"}, appmod.now_iso())
+before = balance()
+appmod._refund_unfinished_runs()
+check("a failed run that was charged is refunded", balance() - before, 40)
+appmod._refund_unfinished_runs()
+check("...once, however often the server starts", balance() - before, 40)
+
 print()
 shutil.rmtree(WORK, ignore_errors=True)
 if FAILED:

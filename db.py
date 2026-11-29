@@ -2940,6 +2940,17 @@ def workspaces_busy_for(owner_id):
         (owner_id,)).fetchone()[0])
 
 
+def workspace_money_events():
+    """Every run, charge and refund event, oldest first, with its owner -
+    what the failed-run refund reads (app.py)."""
+    rows = _connect().execute(
+        "SELECT e.workspace_id, w.owner_id, e.data_json FROM workspace_events e "
+        "JOIN workspaces w ON w.id = e.workspace_id WHERE e.data_json LIKE '%\"type\": \"charge\"%' "
+        "OR e.data_json LIKE '%\"type\": \"refund\"%' OR e.data_json LIKE '%\"type\": \"run\"%' "
+        "ORDER BY e.id").fetchall()
+    return [(r["workspace_id"], r["owner_id"], json.loads(r["data_json"])) for r in rows]
+
+
 def workspace_last_event(ws_id):
     row = _connect().execute("SELECT MAX(id) FROM workspace_events WHERE workspace_id = ?",
                              (ws_id,)).fetchone()

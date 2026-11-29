@@ -10057,7 +10057,8 @@ def _run_site_job(job, thread, asked, usage):
     The build's id goes on `job` first thing, so whoever catches a stop
     can find what was saved."""
     owner = current_owner_id()
-    llm = _builder_llm(usage, use_gemma=job.get("model") == "google")
+    # The chat's website builder writes with the workspace Builder's model.
+    llm = _builder_llm(usage, use_gemma=job.get("model") == "google", prefer=_agent_model("frontend"))
     build_id = uuid.uuid4().hex[:16]
     job["build_id"] = build_id
     who = {"provider": job.get("model"), "model_name": job.get("model_name")}
@@ -10278,7 +10279,8 @@ def _continue_stream(b, thread):
             yield stream_event({"event": "reply", "kind": kind})
             yield reply
             return
-        llm = _builder_llm(usage, use_gemma=state.get("provider") == "google")
+        llm = _builder_llm(usage, use_gemma=state.get("provider") == "google",
+                           prefer=_agent_model("frontend"))
         partial = state.get("partial")
         done = [n for n in state.get("done") or [] if n in b["files"]]
         if mode in ("revise", "revise_premium"):
@@ -10373,17 +10375,22 @@ def _agent_model(agent: str) -> tuple[str, str] | None:
         provider, model = (s.strip() for s in raw.split(":", 1))
         if provider in PROVIDER_TURNS and model:
             return provider, model
-    if agent == "architect":
-        # gpt-oss-120b plans; Parallel search (websearch.py) feeds it.
+    # The owner's line-up (2026-11-29): gpt-oss-120b plans and reviews,
+    # DeepSeek V4 Pro (through OpenRouter, on paid credit) builds the
+    # page and the backend. Until OpenRouter has a key and credit the
+    # builders fall back to Gemini/Gemma exactly as before.
+    deepseek = (("openrouter", openrouter_api.PRO_MODEL)
+                if openrouter_api.configured() and openrouter_api.has_credit() else None)
+    if agent in ("architect", "reviewer"):
+        # Fast, cheap, good at structured JSON; Parallel search
+        # (websearch.py) feeds the planner.
         return ("groq", _groq_model_for("code") or groq_api.PREFERRED[0]) \
             if groq_api.configured() else None
     if agent == "frontend":
-        site = google_api.site_model()      # measured best at pages people want to publish
-        return ("google", site) if site else None
+        site = google_api.site_model()
+        return deepseek or (("google", site) if site else None)
     if agent == "backend":
-        # Not the architect's model: Groq meters per model, and two
-        # agents on one model wait on each other's minute.
-        return ("google", google_api.model_id())
+        return deepseek or ("google", google_api.model_id())
     return None
 
 
@@ -10546,6 +10553,40 @@ def _workspace_kick_once():
     if not _dispatch_kicked:
         _dispatch_kicked = True
         threading.Timer(3.0, _workspace_dispatch).start()
+        threading.Timer(5.0, _refund_unfinished_runs).start()
+
+
+def _refund_unfinished_runs() -> None:
+    """Give back what a run that did not finish was charged. Since
+    ec3f2fe such a run charges nothing; before it, one that died on
+    Groq's daily limit charged 100. Runs once a start, in this process
+    so the signed-in balance cache moves with the table, and each refund
+    is recorded on its run ("refund" event), so none is paid twice."""
+    try:
+        runs: dict[tuple, dict] = {}
+        for ws_id, owner, e in db.workspace_money_events():
+            r = runs.setdefault((ws_id, e.get("run")), {"owner": owner, "state": None,
+                                                         "charged": 0, "refunded": False})
+            if e.get("type") == "run" and e.get("state") not in ("running", "queued"):
+                r["state"] = e.get("state")
+            elif e.get("type") == "charge":
+                r["charged"] += int(e.get("credits") or 0)
+            elif e.get("type") == "refund":
+                r["refunded"] = True
+        for (ws_id, run_id), r in runs.items():
+            if r["charged"] <= 0 or r["refunded"] or r["state"] not in ("failed", "interrupted"):
+                continue
+            balance = db.credit(r["owner"], r["charged"])
+            if balance is not None and r["owner"] in USERS:
+                with CREDITS_LOCK:
+                    USERS[r["owner"]]["credits"]["balance"] = balance
+            db.note_usage(r["owner"], -r["charged"], messages=0)
+            db.workspace_event_add(ws_id, {"type": "refund", "run": run_id, "credits": r["charged"],
+                                           "summary": "Refunded - the build did not finish."}, now_iso())
+            app.logger.warning("[workspace %s] refunded %d credits for unfinished run %s",
+                               ws_id, r["charged"], run_id)
+    except Exception:                               # noqa: BLE001
+        app.logger.exception("[workspaces] refunding unfinished runs failed")
 
 
 def _settle_workspace(ws):
