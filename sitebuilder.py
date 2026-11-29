@@ -1619,6 +1619,27 @@ def _norm(ref: str) -> str:
     return ref.split("#")[0].split("?")[0].lstrip("./").lstrip("/")
 
 
+def _table_creator(src: str) -> str | None:
+    """The name of the function whose body has the CREATE TABLE, by
+    reading lines - NOT a regex. This was
+        def\\s+(\\w+)\\([^)]*\\):[^\\n]*\\n(?:[ \\t]+.*\\n)*?[ \\t]+.*CREATE TABLE
+    whose `[ \\t]+.*` can split each line's indent any number of ways: when
+    the pattern failed, the engine tried every split of every line - 11
+    seconds for an 8-line function, never for a real one - holding the GIL
+    the whole time. It froze the live server twice in one evening."""
+    current = None
+    for line in (src or "").splitlines():
+        m = re.match(r"\s*def\s+(\w+)\s*\(", line)
+        if m:
+            current = m.group(1)
+            continue
+        if line.strip() and not line[:1].isspace() and not line.lstrip().startswith(("#", "@", ")")):
+            current = None                       # back at the top level: no function open
+        if current and "CREATE TABLE" in line:
+            return current
+    return None
+
+
 def check_connections(files: dict, plan: dict, premium: bool) -> dict[str, list[str]]:
     issues: dict[str, list[str]] = {}
 
@@ -1725,8 +1746,7 @@ def check_connections(files: dict, plan: dict, premium: bool) -> dict[str, list[
         main_at = backend.find('if __name__')
         create_at = backend.find("CREATE TABLE")
         if create_at != -1 and main_at != -1:
-            init = re.search(r"def\s+(\w+)\([^)]*\):[^\n]*\n(?:[ \t]+.*\n)*?[ \t]+.*CREATE TABLE", backend)
-            init_name = init.group(1) if init else None
+            init_name = _table_creator(backend)
             called_outside_main = init_name and re.search(
                 r"^(?!\s*def\b).*\b%s\(" % re.escape(init_name), backend[:main_at], re.M)
             if create_at > main_at or (init_name and not called_outside_main
