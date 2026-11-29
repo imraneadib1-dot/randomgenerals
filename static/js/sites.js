@@ -111,6 +111,7 @@ export function renderSiteCard(msgEl, d) {
       });
       actions.append(subs, off);
       body.append(live, actions);
+      if (s.domains_enabled) body.append(domainSection(s));
       return;
     }
 
@@ -151,6 +152,124 @@ export function renderSiteCard(msgEl, d) {
       publish(input.value, go);
     });
     body.append(form);
+  }
+
+  /* The site on its owner's own domain (cfsaas.py on the server): one
+     box to connect it, then the DNS record to add and where it stands. */
+  function domainSection(s) {
+    const box = el("div", "site-domain");
+    box.append(el("strong", "site-domain-title", "Your own domain"));
+    const cd = s.custom_domain;
+    const api = `/api/sites/${encodeURIComponent(d.id)}/domain`;
+
+    if (!cd) {
+      box.append(el("p", "site-card-note",
+        "Already own a domain? Put this site on it - you'll add one DNS record where you bought it."));
+      const form = el("form", "site-publish");
+      const input = /** @type {HTMLInputElement} */ (el("input", "site-domain-input"));
+      input.placeholder = "www.yourname.com";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", "Your domain");
+      const go = /** @type {HTMLButtonElement} */ (el("button", "site-btn site-btn-primary", "Connect"));
+      go.type = "submit";
+      form.append(input, go);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        go.disabled = true;
+        say("");
+        try {
+          draw(await postJSON(api, { domain: input.value }));
+          say("Connected. Now add the DNS record below.");
+        } catch (err) {
+          if (err.body && err.body.signin) { openSettings(); switchModalTab("account"); }
+          say(err.message, true);
+          go.disabled = false;
+        }
+      });
+      box.append(form);
+      return box;
+    }
+
+    const WORDS = {
+      live: "Live",
+      certificate: "Domain found - getting its HTTPS certificate",
+      waiting: "Waiting for your DNS record",
+      error: "Something's wrong",
+    };
+    const row = el("div", "site-live");
+    row.append(el("span", "site-live-dot" + (cd.status === "live" ? "" : " is-pending")));
+    if (cd.status === "live") {
+      const link = el("a", "site-live-link", cd.domain);
+      link.href = cd.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      row.append(el("span", "", "Live at "), link);
+    } else {
+      row.append(el("span", "", `${cd.domain} · ${WORDS[cd.status] || cd.status}`));
+    }
+    box.append(row);
+
+    if (cd.status !== "live" && cd.records.length) {
+      box.append(el("p", "site-card-note",
+        "Add this at your domain registrar (DNS settings). It can take a few minutes to an hour to work."));
+      const table = el("div", "site-dns");
+      cd.records.forEach((r) => {
+        const rec = el("div", "site-dns-row");
+        rec.append(el("code", "site-dns-type", r.type), el("code", "site-dns-name", r.name),
+          el("code", "site-dns-value", r.value));
+        const copy = /** @type {HTMLButtonElement} */ (el("button", "site-btn site-btn-ghost", "Copy"));
+        copy.type = "button";
+        copy.addEventListener("click", () => {
+          navigator.clipboard.writeText(r.value).then(() => { copy.textContent = "Copied"; },
+            () => say("Couldn't copy - select it by hand.", true));
+        });
+        rec.append(copy);
+        if (r.why) rec.title = r.why;
+        table.append(rec);
+      });
+      box.append(table);
+      if (!/^www\./.test(cd.domain)) {
+        box.append(el("p", "site-card-note",
+          "A domain without www needs a registrar that allows CNAME flattening or ALIAS records. " +
+          "If yours doesn't, connect the www. version instead."));
+      }
+    }
+    (cd.problems || []).forEach((p) => box.append(el("p", "site-card-note is-error", p)));
+
+    const actions = el("div", "site-actions");
+    if (cd.status !== "live") {
+      const check = /** @type {HTMLButtonElement} */ (el("button", "site-btn site-btn-ghost", "Check again"));
+      check.type = "button";
+      check.addEventListener("click", async () => {
+        check.disabled = true;
+        try {
+          draw(await getJSON(api + "?check=1"));
+        } catch (err) {
+          say(err.message, true);
+          check.disabled = false;
+        }
+      });
+      actions.append(check);
+    }
+    const remove = /** @type {HTMLButtonElement} */ (el("button", "site-btn site-btn-ghost", "Remove domain"));
+    remove.type = "button";
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try {
+        const res = await fetch(api, { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Couldn't remove it.");
+        draw(data);
+        say("Disconnected. You can remove the DNS record at your registrar.");
+      } catch (err) {
+        say(err.message, true);
+        remove.disabled = false;
+      }
+    });
+    actions.append(remove);
+    box.append(actions);
+    return box;
   }
 
   async function publish(slug, btn) {

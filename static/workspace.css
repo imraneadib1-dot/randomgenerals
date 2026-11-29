@@ -1936,6 +1936,68 @@ html[data-motion="reduced"] .artifact-inner {
   outline: 1px dashed var(--ws-glass-border-strong);
   outline-offset: -1px;
 }
+/* A published site's own domain (static/js/sites.js). */
+.site-domain {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ws-glass-border);
+}
+.site-domain-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ws-ink);
+}
+.site-domain-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-glass-border);
+  background: var(--ws-3);
+  color: var(--ws-ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.site-live-dot.is-pending {
+  background: transparent;
+  outline: 2px solid var(--ws-ink-3);
+  outline-offset: -2px;
+}
+.site-dns {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.site-dns-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.site-dns-row code {
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: var(--ws-3);
+  color: var(--ws-ink-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  .site-dns-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .site-dns-name {
+    grid-column: 2 / 4;
+  }
+}
+.site-card-note.is-error {
+  color: #fca5a5;
+}
 .build-card-note {
   margin: 0;
   font-size: 13px;

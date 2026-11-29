@@ -634,6 +634,22 @@ CREATE TABLE IF NOT EXISTS site_submissions (
 );
 CREATE INDEX IF NOT EXISTS idx_site_submissions ON site_submissions(site_id, created);
 
+-- A domain someone owns, connected to one of their published sites
+-- (cfsaas.py). One per site; a domain belongs to one site at a time.
+-- cf_id is the Cloudflare custom hostname behind it; status is the
+-- last word from Cloudflare (waiting / certificate / live / error),
+-- info_json the DNS records still to add and any problems.
+CREATE TABLE IF NOT EXISTS site_domains (
+    domain     TEXT PRIMARY KEY,
+    site_id    TEXT NOT NULL UNIQUE,
+    owner_id   TEXT NOT NULL,
+    cf_id      TEXT,
+    status     TEXT NOT NULL DEFAULT 'waiting',
+    info_json  TEXT NOT NULL DEFAULT '{}',
+    checked_at TEXT,
+    created    TEXT NOT NULL
+);
+
 -- A website build as it happens (app.py's _BuildRecorder). Written
 -- while the build runs, so a build that stops part-way - the tab
 -- closed, the model ran out of room, a provider gave up - still has
@@ -2793,6 +2809,59 @@ def site_get(site_id):
         "SELECT * FROM sites WHERE id = ?", (site_id,)).fetchone())
 
 
+# ---------------------------------------------------------------- site domains
+def _domain_row(row):
+    if row is None:
+        return None
+    d = dict(row)
+    d["info"] = json.loads(d.pop("info_json") or "{}")
+    return d
+
+
+def domain_get(domain):
+    return _domain_row(_connect().execute(
+        "SELECT * FROM site_domains WHERE domain = ?", (domain,)).fetchone())
+
+
+def domain_for_site(site_id):
+    return _domain_row(_connect().execute(
+        "SELECT * FROM site_domains WHERE site_id = ?", (site_id,)).fetchone())
+
+
+def domain_count():
+    return _connect().execute("SELECT COUNT(*) FROM site_domains").fetchone()[0]
+
+
+def domain_add(domain, site_id, owner_id, cf_id, status, info, now):
+    """-> False when the domain is already connected to a site."""
+    conn = _connect()
+    with _lock:
+        try:
+            conn.execute(
+                "INSERT INTO site_domains (domain, site_id, owner_id, cf_id, status, "
+                "info_json, checked_at, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (domain, site_id, owner_id, cf_id, status, json.dumps(info), now, now))
+        except sqlite3.IntegrityError:
+            return False
+        conn.commit()
+        return True
+
+
+def domain_update(domain, status, info, now):
+    conn = _connect()
+    with _lock:
+        conn.execute("UPDATE site_domains SET status = ?, info_json = ?, checked_at = ? "
+                     "WHERE domain = ?", (status, json.dumps(info), now, domain))
+        conn.commit()
+
+
+def domain_delete(domain):
+    conn = _connect()
+    with _lock:
+        conn.execute("DELETE FROM site_domains WHERE domain = ?", (domain,))
+        conn.commit()
+
+
 # ---------------------------------------------------------------- site builds
 BUILD_STATUSES = ("generating", "complete", "interrupted", "error")
 
@@ -2984,6 +3053,8 @@ def reassign_sites(from_owner, to_owner):
         # The builds behind them (finished or stopped) go with them, or a
         # guest who signs in mid-way could no longer continue their own.
         conn.execute("UPDATE site_builds SET user_id = ? WHERE user_id = ?",
+                     (to_owner, from_owner))
+        conn.execute("UPDATE site_domains SET owner_id = ? WHERE owner_id = ?",
                      (to_owner, from_owner))
         conn.commit()
         return cur.rowcount

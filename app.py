@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 import threading
 import datetime
+import ipaddress
 import urllib.parse
 from typing import Any
 
@@ -59,6 +60,7 @@ import google_api  # noqa: E402  Gemma 4 31B on Google AI Studio - see google_ap
 import groq_api  # noqa: E402  the fast channel - see groq_api.py
 import imagesearch  # noqa: E402  real photos for generated sites
 import sitebuilder  # noqa: E402  plans and writes whole website projects
+import cfsaas  # noqa: E402  people's own domains on their published sites
 import paddle_billing  # noqa: E402  subscriptions where Stripe can't reach
 import kelviq_billing  # noqa: E402  the payment provider, used first when set
 import anthropic_api  # noqa: E402  pip 2, the Pro model
@@ -9463,7 +9465,9 @@ static assets cdn media img images files download downloads dashboard status sta
 help support docs blog news about legal terms privacy security secure login logout
 signin signup auth account accounts billing pay payment payments checkout store shop
 randomgenerals pip dev staging test beta demo preview sites site my me you official
+connect
 """.split())
+# connect.<PUBLISH_DOMAIN> is what people's own domains point at (cfsaas.py).
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$")
 SITE_LIMITS = {"free": 3, "pro": 20}
 
@@ -10113,7 +10117,44 @@ def _site_view(site) -> dict:
         "forms": [f["name"] for f in site["plan"].get("forms", [])],
         "submissions": db.submission_count(site["id"]),
         "domain": PUBLISH_DOMAIN,
+        "domains_enabled": cfsaas.configured(),
+        "custom_domain": _domain_view(db.domain_for_site(site["id"])),
     }
+
+
+# ---- people's own domains (cfsaas.py) --------------------------------
+def _domain_view(row) -> dict | None:
+    if not row:
+        return None
+    info = row.get("info") or {}
+    return {"domain": row["domain"], "status": row["status"],
+            "url": "https://" + row["domain"],
+            "records": info.get("records") or [], "problems": info.get("problems") or [],
+            "checked_at": row.get("checked_at")}
+
+
+def _domain_refresh(row, force: bool = False):
+    """Ask Cloudflare how a domain is doing, at most once a minute unless
+    forced (the Check again button), and never again once it is live."""
+    if not row or not row.get("cf_id") or not cfsaas.configured():
+        return row
+    if row["status"] == "live" and not force:
+        return row
+    try:
+        age = (datetime.datetime.now(datetime.timezone.utc)
+               - datetime.datetime.fromisoformat(row.get("checked_at") or "")).total_seconds()
+    except (TypeError, ValueError):
+        age = 1e9
+    if age < 60 and not force:
+        return row
+    try:
+        s = cfsaas.summary(cfsaas.get(row["cf_id"]), PUBLISH_DOMAIN)
+    except cfsaas.CloudflareError as e:
+        app.logger.warning("[domains] checking %s failed: %s", row["domain"], e)
+        return row
+    info = {"records": s["records"], "problems": s["problems"]}
+    db.domain_update(row["domain"], s["status"], info, now_iso())
+    return db.domain_get(row["domain"])
 
 
 # ---- builds: read back, and continue ----------------------------------
@@ -10331,6 +10372,76 @@ def unpublish_site(site_id):
     if not site:
         return jsonify({"error": "No such site."}), 404
     db.site_unpublish(site_id)
+    return jsonify(_site_view(db.site_get(site_id)))
+
+
+@app.route("/api/sites/<site_id>/domain", methods=["GET", "POST", "DELETE"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def site_domain(site_id):
+    """A published site on its owner's own domain. GET re-checks it with
+    Cloudflare (?check=1 forces it), POST {"domain"} connects one, DELETE
+    disconnects it. Each answers with the site's card view."""
+    site = _own_site(site_id)
+    if not site:
+        return jsonify({"error": "No such site."}), 404
+    row = db.domain_for_site(site_id)
+
+    if request.method == "GET":
+        _domain_refresh(row, force=request.args.get("check") == "1")
+        return jsonify(_site_view(db.site_get(site_id)))
+
+    if request.method == "DELETE":
+        if row:
+            if row.get("cf_id") and cfsaas.configured():
+                try:
+                    cfsaas.delete(row["cf_id"])
+                except cfsaas.CloudflareError as e:
+                    return jsonify({"error": "Couldn't disconnect it: %s" % e}), 502
+            db.domain_delete(row["domain"])
+            app.logger.info("[domains] %s disconnected from %s", row["domain"], site_id)
+        return jsonify(_site_view(db.site_get(site_id)))
+
+    # POST: connect one.
+    if not _signed_in():
+        return jsonify({"error": "Sign in to connect a domain.", "signin": True}), 401
+    if not cfsaas.configured():
+        return jsonify({"error": "Custom domains aren't switched on here yet."}), 503
+    if not site.get("slug") or not site.get("published_files"):
+        return jsonify({"error": "Publish the site first - your domain shows the published version."}), 409
+    if row:
+        return jsonify({"error": "This site already has %s. Remove it first to use another."
+                                 % row["domain"]}), 409
+    payload = request.get_json(force=True, silent=True) or {}
+    try:
+        domain = cfsaas.normalise(str(payload.get("domain") or ""), PUBLISH_DOMAIN)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if db.domain_get(domain):
+        return jsonify({"error": "%s is already connected to a site." % domain}), 409
+    if db.domain_count() >= cfsaas.max_hostnames():
+        app.logger.warning("[domains] at the cap of %d custom domains", cfsaas.max_hostnames())
+        return jsonify({"error": "We can't connect more domains right now - try again soon."}), 503
+    try:
+        try:
+            result = cfsaas.create(domain)
+        except cfsaas.CloudflareError as e:
+            # Left in the zone by a disconnect that half-failed: it is in
+            # nobody's row (checked above), so take it over.
+            if "already exists" not in str(e).lower():
+                raise
+            result = cfsaas.find(domain)
+            if not result:
+                raise
+    except cfsaas.CloudflareError as e:
+        app.logger.warning("[domains] connecting %s failed: %s", domain, e)
+        return jsonify({"error": "Cloudflare wouldn't take %s: %s" % (domain, e)}), 502
+    s = cfsaas.summary(result, PUBLISH_DOMAIN)
+    if not db.domain_add(domain, site_id, site["owner_id"], result.get("id"), s["status"],
+                         {"records": s["records"], "problems": s["problems"]}, now_iso()):
+        # Two presses at once, or the same domain from two sites: the
+        # first one keeps it, and the Cloudflare hostname stays with it.
+        return jsonify({"error": "%s is already connected to a site." % domain}), 409
+    app.logger.info("[domains] %s connected to %s (%s)", domain, site_id, s["status"])
     return jsonify(_site_view(db.site_get(site_id)))
 
 
@@ -10638,14 +10749,61 @@ def _site_response(body, ctype, status=200):
     return resp
 
 
-def _site_not_found(slug):
+def _site_not_found(host_label):
+    """`host_label` is the address asked for: slug.<PUBLISH_DOMAIN>, or a
+    connected domain."""
     page = ("<!doctype html><meta charset=utf-8><title>Nothing here yet</title>"
             "<body style=\"font:16px system-ui;display:grid;place-items:center;min-height:90vh;"
             "background:#09090b;color:#fafafa;text-align:center\"><div><h1>Nothing here yet</h1>"
-            "<p style=\"color:#a1a1aa\">%s.%s isn't a published site.</p>"
+            "<p style=\"color:#a1a1aa\">%s isn't a published site.</p>"
             "<p><a style=\"color:#a5b4fc\" href=\"https://%s\">Build one with RandomGenerals</a></p>"
-            "</div></body>" % (escape(slug), PUBLISH_DOMAIN, PUBLISH_DOMAIN))
+            "</div></body>" % (escape(host_label), PUBLISH_DOMAIN))
     return _site_response(page, _SITE_TYPES[".html"], 404)
+
+
+def _bare_host(host: str) -> str:
+    """'WWW.Example.com:443' -> 'www.example.com'; '[::1]:5000' -> '::1'."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:host.find("]")] if "]" in host else host[1:]
+    elif host.count(":") == 1:
+        host = host.split(":")[0]
+    return host.rstrip(".")
+
+
+def _is_app_host(host: str) -> bool:
+    """This app's own names - the domain and its subdomains, this machine,
+    an IP - as opposed to a domain somebody connected to their site."""
+    if (host == PUBLISH_DOMAIN or host.endswith("." + PUBLISH_DOMAIN)
+            or host in ("localhost", "") or host.endswith(".localhost")):
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    extra = {h.strip().lower() for h in (os.environ.get("APP_HOSTS") or "").split(",") if h.strip()}
+    return host in extra
+
+
+def _published_site_for_request():
+    """-> (site or None, the address asked for), or None when the request
+    is for the app itself."""
+    slug = _site_slug_for_host(request.host)
+    if slug is not None:
+        return db.site_by_slug(slug), "%s.%s" % (slug, PUBLISH_DOMAIN)
+    host = _bare_host(request.host)
+    # Only with custom domains switched on: everywhere else a name this
+    # app does not know (a host it is deployed under) is still the app.
+    # With them on, the tunnel sends every hostname here, and the only
+    # ones Cloudflare lets through are this zone's and the connected ones.
+    if not cfsaas.configured() or _is_app_host(host):
+        return None
+    row = db.domain_get(host)
+    site = db.site_get(row["site_id"]) if row else None
+    if site and not (site.get("slug") and site.get("published_files")):
+        site = None                  # unpublished: the domain shows nothing
+    return site, host
 
 
 def _site_form(site, form_name):
@@ -10682,15 +10840,17 @@ def _site_form(site, form_name):
 
 
 def _serve_published_site():
-    """Answer requests for <slug>.<PUBLISH_DOMAIN> before anything else
-    runs: no session, no visit counting, and none of the app's own routes
-    - a published page shares nothing with the app but the server."""
-    slug = _site_slug_for_host(request.host)
-    if slug is None:
+    """Answer requests for <slug>.<PUBLISH_DOMAIN>, or for a domain its
+    owner connected, before anything else runs: no session, no visit
+    counting, and none of the app's own routes - a published page shares
+    nothing with the app but the server."""
+    found = _published_site_for_request()
+    if found is None:
         return None
-    site = db.site_by_slug(slug)
+    site, asked = found
     if not site:
-        return _site_not_found(slug)
+        return _site_not_found(asked)
+    slug = site["slug"]
     path = request.path
     if path.startswith("/api/forms/"):
         if request.method != "POST":
@@ -10705,7 +10865,7 @@ def _serve_published_site():
     if name not in files and name + ".html" in files:
         name += ".html"
     if name not in files or not _site_public(name):
-        return _site_not_found(slug) if name == "index.html" else \
+        return _site_not_found(asked) if name == "index.html" else \
             _site_response("Not found", "text/plain; charset=utf-8", 404)
     ext = os.path.splitext(name)[1].lower()
     body = files[name]
@@ -10730,7 +10890,14 @@ def _refuse_published_site_origins():
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return None
     origin = request.headers.get("Origin") or ""
-    if origin and _site_slug_for_host(urllib.parse.urlparse(origin).hostname or ""):
+    if not origin:
+        return None
+    origin_host = (urllib.parse.urlparse(origin).hostname or "").lower()
+    if _site_slug_for_host(origin_host):
+        return jsonify({"error": "Cross-site request refused."}), 403
+    # A connected domain is another site to the browser (no login cookie
+    # rides along), but its pages are the same authors' - refused alike.
+    if origin_host and not _is_app_host(origin_host) and db.domain_get(origin_host):
         return jsonify({"error": "Cross-site request refused."}), 403
     return None
 
