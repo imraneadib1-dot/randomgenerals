@@ -289,6 +289,47 @@ check("a revision is written by the owner", p.files["index.html"],
       "<html><body>make the heading bigger</body></html>")
 check("...and logged", p.log[-1]["kind"] if p.log else None, "revise_request")
 
+# ================================================================ 8
+print("== caught in live runs ==")
+cut = {"index.html": "<html><body><nav class=\"{\"contract_change_request\": {}}",
+       "js/app.js": GOOD_JS, "backend/app.py": BACKEND}
+check("a page cut off part-way is a mismatch for its owner",
+      any(i["path"] == "index.html" and "incomplete" in i["issue"] for i in orc.static_check(cut, contract())),
+      True)
+from agents import team as agent_team                      # noqa: E402
+
+
+class FakeCtx:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.asked = []
+
+    def llm(self, messages, max_tokens, effort, label):
+        self.asked.append(messages)
+        return self.replies.pop(0)
+
+    def progress(self, text):
+        pass
+
+
+msgs = [{"role": "system", "content": "SYS\n\n" + agent_team.CHANGE_PROTOCOL}, {"role": "user", "content": "go"}]
+ctx = FakeCtx([("```html\n<html><body><nav class=\"site-navigation\">", "length"),
+               ('{"contract_change_request": {"reason": "no context"}}', "stop"),
+               ("</nav></body></html>", "stop")])
+body = agent_team.write_file(ctx, "index.html", msgs)
+check("a continuation that is not code is asked again, not joined in", body,
+      "<html><body><nav class=\"site-navigation\"></nav></body></html>")
+check("...and continuations are not offered the change protocol",
+      agent_team.CHANGE_PROTOCOL in ctx.asked[1][0]["content"], False)
+ctx = FakeCtx([("```html\n<html><body>", "length"), ("Sorry, I can't.", "stop"), ("Sorry.", "stop")])
+try:
+    agent_team.write_file(ctx, "index.html", msgs)
+    got = "saved"
+except RuntimeError:
+    got = "failed (and the orchestrator retries)"
+check("twice not code: the attempt fails rather than saving a broken file", got,
+      "failed (and the orchestrator retries)")
+
 print()
 if FAILED:
     print("%d FAILED:" % len(FAILED))

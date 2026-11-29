@@ -631,10 +631,17 @@ def static_check(files: dict[str, str], contract: dict) -> list[dict]:
     for path in owned:
         if path and path not in files:
             issues.append({"path": path, "issue": "%s is in the file tree but was never written." % path})
-    # A page that loads a stylesheet or script the project does not have.
+    # A page that loads a stylesheet or script the project does not have,
+    # or that stops part-way (a reply cut off, or something not HTML
+    # joined into it - both seen in live runs).
     for name, src in files.items():
         if not name.endswith(".html") or name.startswith(("backend/", "contract/")):
             continue
+        tail = (src or "").rstrip()[-400:].lower()
+        if "</html>" not in tail or "contract_change_request" in (src or ""):
+            issues.append({"path": name, "issue": "%s is incomplete - it does not end with </body></html> "
+                                                  "(it was cut off part-way). Write the whole page again, "
+                                                  "complete." % name})
         base = name.rsplit("/", 1)[0] + "/" if "/" in name else ""
         for ref in re.findall(r"""<(?:link|script)\b[^>]*?(?:href|src)\s*=\s*["']([^"'#?]+)""", src or ""):
             if re.match(r"^(?:[a-z]+:|//)", ref, re.I):

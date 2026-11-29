@@ -86,18 +86,38 @@ def write_file(ctx, name: str, messages: list[dict], max_tokens: int = 7000,
             return req
     body = sitebuilder._fenced(text)
     parts = 0
+    # A continuation is told nothing about contract change requests: in a
+    # live run the model answered "continue the page" with one - JSON, in
+    # the middle of index.html - and it was joined into the file.
+    continue_system = {"role": "system", "content": messages[0]["content"].replace(
+        CHANGE_PROTOCOL, "You are part-way through writing a file. Only ever output its code.")}
     while finish == "length" and parts < MAX_PARTS:
         parts += 1
         ctx.progress("%s ran long - continuing it (part %d)" % (name, parts + 1))
-        more, finish = ctx.llm(messages[:1] + [messages[-1],
-                                               {"role": "assistant", "content": "```"
-                                                + sitebuilder.lang_of(name) + "\n" + body[-9000:]},
-                                               {"role": "user", "content": sitebuilder.CONTINUE_ASK}],
-                               max_tokens, "low", "%s (part %d)" % (name, parts + 1))
+        for attempt in (1, 2):
+            more, finish = ctx.llm([continue_system, messages[-1],
+                                    {"role": "assistant", "content": "```"
+                                     + sitebuilder.lang_of(name) + "\n" + body[-9000:]},
+                                    {"role": "user", "content": sitebuilder.CONTINUE_ASK}],
+                                   max_tokens, "low", "%s (part %d)" % (name, parts + 1))
+            if not _not_code(more):
+                break
+            if attempt == 2:
+                # Better a failed attempt (the orchestrator retries the
+                # agent) than a file saved with prose or JSON inside it.
+                raise RuntimeError("the model would not continue %s with code" % name)
         body = sitebuilder.join_continuation(body, more)
     if len(body.strip()) < 40:
         raise RuntimeError("the model did not write %s" % name)
     return body
+
+
+def _not_code(text: str) -> bool:
+    """A continuation that is a request, an apology or empty, not code."""
+    head = (text or "").strip()[:300].lower()
+    return (not head or "contract_change_request" in head
+            or head.startswith(("i'm sorry", "i am sorry", "sorry", "i cannot", "i can't",
+                                "unfortunately", "as an ai")))
 
 
 # ================================================================ architect
