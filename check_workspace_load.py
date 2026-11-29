@@ -52,14 +52,13 @@ def check(label, got, want):
 
 def contract_for(tag):
     return {
-        "spec": {"title": tag, "summary": tag, "audience": "x", "pages": [], "features": [], "style": "x",
-                 "references": []},
+        "spec": {"brand": tag, "summary": tag, "audience": "x", "sections": [{"id": "hero", "heading": tag}],
+                 "assets": []},
         "api": {"endpoints": [{"method": "POST", "path": "/api/messages", "request": {}, "response": {}}]},
         "data_models": {"entities": []},
         "design_tokens": {"colors": {}, "fonts": {}, "spacing": {}},
         "file_tree": {"files": [{"path": "backend/app.py", "owner": "backend"},
-                                {"path": "index.html", "owner": "frontend"},
-                                {"path": "js/app.js", "owner": "frontend"}]},
+                                {"path": "index.html", "owner": "frontend"}]},
     }
 
 
@@ -72,15 +71,17 @@ def fake_builder_llm(usage, use_gemma=False, prefer=None):
         tag = re.search(r"SITE-\d+", " ".join(m["content"] for m in messages)).group(0)
         if label == "contract":
             text = json.dumps(contract_for(tag))
-        elif label == "integration review":
-            text = '{"mismatches": []}'
+        elif label == "review":
+            text = '{"edits": [], "done": true}'
         elif label.startswith("backend/"):
             text = ("```\nfrom flask import Flask\napp = Flask(__name__)\n# %s\n"
                     "@app.post('/api/messages')\ndef m():\n    return {}\n```" % tag)
         elif label.startswith("index.html"):
-            text = "```\n<!doctype html><html><body><!-- %s --><script src=\"js/app.js\"></script></body></html>\n```" % tag
+            text = ("```\n<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head>"
+                    "<body><section id=\"hero\"><h1>%s</h1></section><script>fetch('/api/messages', "
+                    "{method: 'POST', body: '{}'});</script></body></html>\n```" % tag)
         else:
-            text = "```\n// %s\nfetch('/api/messages', {method: 'POST', body: '{}'});\n```" % tag
+            text = "```\n// %s\n```" % tag
         usage["tokens"] = usage.get("tokens", 0) + len(text) // 4
         usage["last_model"] = "fake:model"
         return text, "stop"
@@ -150,7 +151,7 @@ leaks = []
 for i, w in enumerate(ids):
     tag = "SITE-%02d" % i
     p = db.workspace_get(w)["project"]
-    if p["status"] != {"architect": "done", "backend": "done", "frontend": "done"}:
+    if p["status"] != {"architect": "done", "backend": "done", "frontend": "done", "reviewer": "done"}:
         leaks.append("%s: status %s" % (tag, p["status"]))
     text = json.dumps(p["files"])
     others = set(re.findall(r"SITE-\d+", text)) - {tag}

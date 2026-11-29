@@ -39,8 +39,8 @@ for _limiter in (appmod.LIMIT_CHAT,):
 appmod.websearch.search = lambda q, n=5: []
 
 CONTRACT = {
-    "spec": {"title": "Crumb Bakery", "summary": "Bread at dawn", "audience": "neighbours",
-             "pages": [{"path": "index.html"}], "features": ["contact form"], "style": "warm", "references": []},
+    "spec": {"brand": "Crumb Bakery", "summary": "Bread at dawn", "audience": "neighbours",
+             "sections": [{"id": "hero", "heading": "Crumb Bakery"}], "assets": []},
     "api": {"endpoints": [{"method": "POST", "path": "/api/messages", "summary": "save a message",
                            "request": {"type": "object", "required": ["name", "message"],
                                        "properties": {"name": {"type": "string"}, "message": {"type": "string"}}},
@@ -53,27 +53,13 @@ CONTRACT = {
     "file_tree": {"files": [
         {"path": "backend/app.py", "owner": "backend", "purpose": "routes"},
         {"path": "index.html", "owner": "frontend", "purpose": "the page"},
-        {"path": "css/styles.css", "owner": "frontend", "purpose": "styles"},
-        {"path": "js/app.js", "owner": "frontend", "purpose": "the form"},
     ]},
 }
 BODIES = {
     "backend/app.py": "from flask import Flask, request\napp = Flask(__name__)\n\n"
                       "@app.post('/api/messages')\ndef messages():\n    return {'id': 1}, 201\n\n"
                       "if __name__ == '__main__':\n    app.run()\n",
-    "index.html": "<!doctype html><html><head><link rel=\"stylesheet\" href=\"css/styles.css\"></head><body>"
-                  "<h1>Crumb Bakery</h1><form id=\"contact\"><input name=\"name\" id=\"name\">"
-                  "<textarea name=\"message\" id=\"message\"></textarea><button>Send</button></form>"
-                  "<p id=\"status\"></p><script src=\"js/app.js\"></script></body></html>",
-    "css/styles.css": ":root { --accent: #a0522d; }\nbody { font-family: system-ui; padding: 24px; }\n"
-                      "h1 { color: var(--accent); }\n",
-    "js/app.js": "document.getElementById('contact').addEventListener('submit', async (e) => {\n"
-                 "  e.preventDefault();\n"
-                 "  const res = await fetch('/api/messages', {method: 'POST', body: JSON.stringify({\n"
-                 "    name: document.getElementById('name').value, message: document.getElementById('message').value})});\n"
-                 "  const data = await res.json();\n"
-                 "  document.getElementById('status').textContent = res.ok ? 'Sent #' + data.id : data.error;\n"
-                 "});\n",
+    "index.html": '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Crumb Bakery</title><style>:root { --accent: #a0522d; } body { font-family: system-ui; padding: 24px; } h1 { color: var(--accent); }</style></head><body><main><section id="hero"><h1>Crumb Bakery</h1><form id="contact"><label for="name">Name</label><input name="name" id="name"><label for="message">Message</label><textarea name="message" id="message"></textarea><button>Send</button></form><p id="status">Ready</p></section></main><script>document.getElementById("contact").addEventListener("submit", async (e) => {\n  e.preventDefault();\n  const res = await fetch("/api/messages", {method: "POST", body: JSON.stringify({\n    name: document.getElementById("name").value, message: document.getElementById("message").value})});\n  const data = await res.json();\n  document.getElementById("status").textContent = res.ok ? "Sent #" + data.id : data.error;\n});</script></body></html>',
 }
 
 
@@ -83,8 +69,8 @@ def fake_builder_llm(usage, use_gemma=False, prefer=None):
         time.sleep(0.6)                      # slow enough to watch "working"
         if label == "contract":
             text = json.dumps(CONTRACT)
-        elif label == "integration review":
-            text = '{"mismatches": []}'
+        elif label == "review":
+            text = '{"edits": [], "done": true}'
         else:
             text = "```\n" + BODIES.get(label.split(" ")[0], "x" * 100) + "\n```"
         usage["tokens"] = usage.get("tokens", 0) + len(text) // 4

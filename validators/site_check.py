@@ -145,11 +145,14 @@ def check_page(html: str, name: str = "index.html") -> list[dict]:
         if n > 1:
             out.append({"code": "duplicate_id", "message": "id=\"%s\" is used %d times; an id must be "
                                                             "unique." % (ident, n), "where": 'id="%s"' % ident})
-    text = " ".join(p.text_chunks)
-    for m in REPEATED.finditer(text):
-        if m.group(1).lower() not in REPEAT_OK:
-            out.append({"code": "repeated_word", "message": "\"%s\" is repeated in the text." % m.group(0),
-                        "where": text[max(0, m.start() - 40):m.end() + 40].strip()})
+    # Within one run of text only: the title and the h1 both saying the
+    # brand ("<title>Crumb</title> ... <h1>Crumb Bakery") is not a typo.
+    for chunk in p.text_chunks:
+        chunk = re.sub(r"\s+", " ", chunk)
+        for m in REPEATED.finditer(chunk):
+            if m.group(1).lower() not in REPEAT_OK:
+                out.append({"code": "repeated_word", "message": "\"%s\" is repeated in the text." % m.group(0),
+                            "where": chunk[max(0, m.start() - 40):m.end() + 40].strip()})
     for m in LOREM.finditer(html or ""):
         out.append({"code": "lorem_ipsum", "message": "Placeholder Latin (lorem ipsum) is left in. Write "
                                                        "real copy.", "where": (html or "")[max(0, m.start() - 40):m.end() + 40]})
@@ -180,3 +183,10 @@ def check_project(files: dict[str, str]) -> list[dict]:
 CODES = ["broken_anchor", "head_in_body", "missing_alt", "duplicate_id", "repeated_word", "empty_section",
          "lorem_ipsum", "missing_viewport", "empty_heading", "empty_link", "asset_unresolved", "no_h1",
          "multiple_h1", "unparseable"]
+
+
+def as_issues(files: dict[str, str], contract: dict | None = None) -> list[dict]:
+    """check_project in the orchestrator's issue shape - what the website
+    agents' reviewer is handed (agents/orchestrator.py extra_checks)."""
+    return [{"path": f["file"], "issue": f["message"], "code": f["code"], "where": f["where"]}
+            for f in check_project(files)]

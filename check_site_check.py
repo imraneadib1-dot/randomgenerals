@@ -58,6 +58,8 @@ for code, html in cases.items():
 print("== what it must not flag ==")
 check("words in a script are not 'text'", any(f["code"] == "repeated_word" for f in check_page(GOOD)), False)
 check("'that that' is English", any("that that" in f["message"] for f in check_page(GOOD)), False)
+check("the title and the h1 both naming the brand is not a repeat",
+      codes(GOOD.replace("<h1>Bread worth", "<h1>Atlas Bakery: bread worth")), [])
 check("an icon button with an aria-label is labelled", "empty_link" in codes(GOOD), False)
 check("a section holding only an image is not empty",
       codes(GOOD.replace("</main>", '<section id="g"><img src="a.jpg" alt="x"></section></main>')), [])

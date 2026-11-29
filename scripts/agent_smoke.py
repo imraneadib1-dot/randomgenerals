@@ -42,7 +42,7 @@ def emit(e):
 
 project = orc.Project(ask)
 o = orc.Orchestrator(project, agent_team.team(search=appmod.websearch.search),
-                     appmod._agent_llm_for(emit), emit)
+                     appmod._agent_llm_for(emit), emit, extra_checks=appmod.site_check.as_issues)
 for a in orc.AGENTS:
     print("%-9s asks %s first" % (a, appmod._agent_model(a)))
 t0 = time.time()

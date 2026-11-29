@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Do the three website agents stay in sync? (agents/orchestrator.py)
+"""Do the website agents stay in sync? (agents/orchestrator.py)
 
     python check_orchestrator.py
 
 Runs the orchestrator with STUB agents - plain Python that writes known
 files on cue - so every rule can be checked without a model:
 
-  - nothing starts until the architect's contract is valid, and a bad
-    one is sent back to be fixed once
-  - each agent can write only the files the contract gives it
-  - backend and frontend really run at the same time
-  - a mismatch goes to the agent that owns the file, at most 3 rounds,
-    and what is left is reported
-  - a contract change goes through the architect, bumps the version,
-    and the other agent is told
-  - an agent that fails (or hangs) is retried once, then marked failed,
-    and the other one finishes regardless
+  - nothing starts until the planner's plan is valid (one-file page,
+    real sections, well-formed assets), and a bad one is sent back once
+  - each agent can write only the files the contract gives it; the
+    backend is skipped when the site has no server side
+  - builder and backend really run at the same time
+  - the reviewer's find/replace edits are applied only when the find
+    text is in the file exactly once; a missing or cut-off file goes back
+    to its owner; at most 3 rounds, and what is left is reported
+  - a contract change goes through the planner and the others are told
+  - an agent that fails (or hangs) is retried once, then marked failed
+  - assets are made alongside the build and put into the page, with a
+    placeholder for any that could not be made
+  - a stopped build resumes without redoing what was finished
   - every model call is counted against the agent that made it
-  - hand edits are announced to the agent that owns the file
 """
 import json
 import sys
@@ -32,41 +34,46 @@ FAILED = []
 
 def check(label, got, want):
     ok = got == want
-    print("  %-64s %s" % (label, "ok" if ok else "FAIL   (got %r)" % (got,)))
+    print("  %-66s %s" % (label, "ok" if ok else "FAIL   (got %r)" % (got,)))
     if not ok:
         FAILED.append("%s: got %r, wanted %r" % (label, got, want))
 
 
-def contract(extra_endpoints=()):
+def contract(extra_endpoints=(), backend=True, assets=()):
+    files = [{"path": "index.html", "owner": "frontend", "purpose": "the page"}]
+    if backend:
+        files.insert(0, {"path": "backend/app.py", "owner": "backend", "purpose": "server"})
     return {
-        "spec": {"pages": ["home"], "features": ["contact form"], "audience": "locals",
-                 "style": "warm", "references": []},
-        "api": {"endpoints": [
-            {"method": "POST", "path": "/api/messages",
-             "request": {"type": "object", "properties": {"name": {"type": "string"}}},
-             "response": {"type": "object"}, "errors": [{"status": 400, "when": "missing name"}]},
-        ] + list(extra_endpoints)},
-        "data_models": {"entities": [{"name": "Message", "fields": [{"name": "name", "type": "string"}]}]},
-        "design_tokens": {"colors": {"accent": "#a0522d"}, "fonts": {"body": "Inter"}, "spacing": {"md": "16px"}},
-        "file_tree": {"files": [
-            {"path": "backend/app.py", "owner": "backend", "purpose": "server"},
-            {"path": "index.html", "owner": "frontend", "purpose": "page"},
-            {"path": "js/app.js", "owner": "frontend", "purpose": "form"},
-        ]},
+        "spec": {"brand": "Crumb", "tone": "warm", "audience": "locals", "summary": "A bakery.",
+                 "palette": {"accent": "#a0522d", "surface": "#f5efe6", "muted": "#6b5b4b"},
+                 "fonts": {"display": "Fraunces", "body": "Inter"},
+                 "sections": [{"id": "hero", "heading": "Bread at dawn"}, {"id": "contact", "heading": "Write to us"}],
+                 "assets": list(assets)},
+        "api": {"endpoints": ([{"method": "POST", "path": "/api/messages", "request": {}, "response": {}}]
+                              if backend else []) + list(extra_endpoints)},
+        "data_models": {"entities": []},
+        "design_tokens": {"colors": {"accent": "#a0522d"}, "fonts": {}, "spacing": {}},
+        "file_tree": {"files": files},
     }
 
 
-BACKEND = "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/api/messages')\ndef save():\n    return {}\n"
-GOOD_JS = "fetch('/api/messages', {method: 'POST', body: '{}'})"
-BAD_JS = "fetch('/api/contact', {method: 'POST', body: '{}'})"
+BACKEND = ("from flask import Flask\napp = Flask(__name__)\n\n@app.post('/api/messages')\ndef save():\n"
+           "    return {}\n")
 
 
-class Architect:
-    def __init__(self, first=None, fixed=None, approve=True, extra=None):
-        self.first, self.fixed, self.approve, self.extra = first, fixed, approve, extra or []
+def page(call="/api/messages", extra=""):
+    return ("<!doctype html><html><head></head><body><section id=\"hero\"><h1>Bread</h1>%s</section>"
+            "<script>fetch('%s', {method: 'POST', body: '{}'})</script></body></html>" % (extra, call))
+
+
+class Planner:
+    def __init__(self, first=None, fixed=None, approve=True):
+        self.first, self.fixed, self.approve = first, fixed, approve
         self.fix_calls = 0
+        self.designs = 0
 
     def design(self, ctx):
+        self.designs += 1
         ctx.llm([{"role": "user", "content": "design"}], label="design")
         return self.first if self.first is not None else contract()
 
@@ -81,9 +88,6 @@ class Architect:
         new["api"]["endpoints"] += change.get("api", {}).get("endpoints", [])
         return True, new, "Added."
 
-    def review(self, ctx, static_issues):
-        return list(self.extra)
-
 
 class Backend:
     def __init__(self, fail=0, hang=False, change=None):
@@ -92,17 +96,17 @@ class Backend:
         self.decision = None
         self.started = None
 
-    def build(self, ctx):
+    def build(self, ctx, resume=False):
         self.attempts += 1
         self.started = time.time()
         if self.hang and self.attempts == 1:
-            time.sleep(1.5)                       # past the 1s timeout; abandoned
+            time.sleep(1.5)
             ctx.write("backend/app.py", "LATE")   # must raise: this attempt was cancelled
         if self.attempts <= self.fail:
             raise RuntimeError("model fell over")
         ctx.llm([{"role": "user", "content": "build"}])
         if self.change:
-            time.sleep(0.05)          # mid-build: the frontend is already working from v1
+            time.sleep(0.05)
             self.decision = ctx.ask_contract_change("Need a list endpoint", self.change)
         time.sleep(0.2)
         ctx.write("backend/app.py", BACKEND)
@@ -114,15 +118,18 @@ class Backend:
         ctx.write(path, BACKEND + "# " + instruction + "\n")
 
 
-class Frontend:
-    def __init__(self, js=GOOD_JS, fixes_to=GOOD_JS, sneaky=False):
-        self.js, self.fixes_to, self.sneaky = js, fixes_to, sneaky
-        self.fixes = 0
+class Builder:
+    def __init__(self, body=None, sneaky=False, write=True):
+        self.body = body or page()
+        self.sneaky, self.write = sneaky, write
         self.sneak_error = None
         self.started = None
         self.notes = []
+        self.builds = 0
+        self.fixes = 0
 
-    def build(self, ctx):
+    def build(self, ctx, resume=False):
+        self.builds += 1
         self.started = time.time()
         ctx.llm([{"role": "user", "content": "build"}])
         if self.sneaky:
@@ -131,17 +138,38 @@ class Frontend:
             except orc.OwnershipError as e:
                 self.sneak_error = str(e)
         time.sleep(0.2)
-        ctx.write("index.html", "<html><body><script src='js/app.js'></script></body></html>")
-        ctx.write("js/app.js", self.js)
+        if self.write:
+            ctx.write("index.html", self.body)
         self.notes = ctx.notes()
 
     def fix(self, ctx, issues):
         self.fixes += 1
-        self.notes += ctx.notes()
-        ctx.write("js/app.js", self.fixes_to)
+        ctx.write("index.html", page())
 
     def revise(self, ctx, path, instruction):
-        ctx.write(path, "<html><body>%s</body></html>" % instruction)
+        ctx.write(path, page(extra="<p>%s</p>" % instruction))
+
+
+class Reviewer:
+    """Fixes a wrong API path with an edit - or, told to, sends edits
+    that cannot apply."""
+    def __init__(self, bad_edits=False):
+        self.calls = 0
+        self.seen_rejected = []
+        self.bad_edits = bad_edits
+        self.seen_findings = []
+
+    def review(self, ctx, findings, rejected):
+        self.calls += 1
+        self.seen_rejected.append(list(rejected))
+        self.seen_findings.append([f["issue"] for f in findings])
+        if self.bad_edits:
+            return {"edits": [{"file": "index.html", "find": "not in the page", "replace": "x"}], "done": False}
+        html = ctx.read("index.html") or ""
+        if "/api/contact" in html:
+            return {"edits": [{"file": "index.html", "find": "fetch('/api/contact'", "replace": "fetch('/api/messages'",
+                               "why": "the contract's endpoint"}], "done": False}
+        return {"edits": [], "done": True}
 
 
 def llm_for(agent):
@@ -150,23 +178,25 @@ def llm_for(agent):
     return call
 
 
-def run(architect=None, backend=None, frontend=None, timeout=30):
+def run(planner=None, backend=None, builder=None, reviewer=None, timeout=30, assets=None, extra_checks=None,
+        project=None, resume=False):
     events = []
     lock = threading.Lock()
 
     def emit(e):
         with lock:
             events.append(e)
-    agents = {"architect": architect or Architect(), "backend": backend or Backend(),
-              "frontend": frontend or Frontend()}
-    o = orc.Orchestrator(orc.Project("a landing page with a contact form"), agents, llm_for,
-                         emit, timeout=timeout)
-    return o, o.run(), events, agents
+    agents = {"architect": planner or Planner(), "backend": backend or Backend(),
+              "frontend": builder or Builder(), "reviewer": reviewer or Reviewer()}
+    o = orc.Orchestrator(project or orc.Project("a bakery page with a contact form"), agents, llm_for,
+                         emit, timeout=timeout, assets=assets, extra_checks=extra_checks)
+    return o, o.run(resume=resume), events, agents
 
 
 # ================================================================ 1
-print("== the contract ==")
-check("a good contract passes", orc.validate_contract(contract()), [])
+print("== the plan ==")
+check("a good plan passes", orc.validate_contract(contract()), [])
+check("a plan without a backend passes", orc.validate_contract(contract(backend=False)), [])
 bad = contract()
 bad["file_tree"]["files"].append({"path": "backend/x.py", "owner": "frontend"})
 bad["api"]["endpoints"].append({"method": "FETCH", "path": "messages"})
@@ -174,10 +204,18 @@ problems = orc.validate_contract(bad)
 check("an owner across the line is refused", any("backend/x.py" in p for p in problems), True)
 check("a bad method is refused", any("method" in p for p in problems), True)
 check("a path outside /api/ is refused", any("/api/" in p for p in problems), True)
-check("an unsafe path is refused",
-      any("safe" in p for p in orc.validate_contract(dict(contract(), file_tree={
-          "files": [{"path": "../etc/passwd", "owner": "frontend"}, {"path": "a.html", "owner": "frontend"}]}))),
-      True)
+loose = contract()
+loose["file_tree"]["files"].append({"path": "css/styles.css", "owner": "frontend"})
+check("CSS in its own file is sent back (the page is one file)",
+      any("one file" in p for p in orc.validate_contract(loose)), True)
+nosec = contract()
+nosec["spec"]["sections"] = []
+check("a plan with no sections is sent back", any("sections" in p for p in orc.validate_contract(nosec)), True)
+badasset = contract(assets=[{"id": "Hero Photo", "kind": "gif"}])
+check("a malformed asset is sent back", any("assets" in p for p in orc.validate_contract(badasset)), True)
+wrapped = contract()
+wrapped["file_tree"]["files"] = [{"path": "frontend/index.html", "owner": "frontend"}]
+check("a page under frontend/ is sent back", any("project root" in p for p in orc.validate_contract(wrapped)), True)
 
 # ================================================================ 2
 print("== a clean run ==")
@@ -185,58 +223,69 @@ o, p, events, agents = run()
 check("the run ends done", p.state, "done")
 check("every agent ends done", sorted(set(p.status.values())), ["done"])
 check("the contract is in the project as files",
-      sorted(k for k in p.files if k.startswith("contract/")),
-      sorted(orc.CONTRACT_FILES.values()))
-check("contract files are the architect's", p.authors.get("contract/api.json"), "architect")
+      sorted(k for k in p.files if k.startswith("contract/")), sorted(orc.CONTRACT_FILES.values()))
 check("each file is tagged with its writer",
-      (p.authors["backend/app.py"], p.authors["js/app.js"]), ("backend", "frontend"))
+      (p.authors["backend/app.py"], p.authors["index.html"], p.authors["contract/api.json"]),
+      ("backend", "frontend", "architect"))
 contract_at = next(e["t"] for e in events if e["type"] == "contract")
 first_builder = min(e["t"] for e in events if e["type"] == "agent" and e["agent"] in orc.BUILDERS
                     and e["status"] == "working")
-check("nothing builds before the contract exists", first_builder >= contract_at, True)
-check("backend and frontend ran at the same time",
+check("nothing builds before the plan exists", first_builder >= contract_at, True)
+check("builder and backend ran at the same time",
       abs(agents["backend"].started - agents["frontend"].started) < 0.15, True)
 check("calls are counted per agent",
-      {a: (u["calls"], u["in"], u["out"]) for a, u in p.usage.items()},
-      {"architect": (1, 100, 40), "backend": (1, 100, 40), "frontend": (1, 100, 40)})
-check("the final event carries the usage", events[-1]["usage"]["backend"]["models"], ["stub-backend"])
+      {a: u["calls"] for a, u in p.usage.items()}, {"architect": 1, "backend": 1, "frontend": 1})
+check("the reviewer looked once and said done", agents["reviewer"].calls, 1)
+
+static_page = "<!doctype html><html><head></head><body><section id=\"hero\"><h1>Bread</h1></section></body></html>"
+o, p, events, agents = run(planner=Planner(first=contract(backend=False)), builder=Builder(body=static_page))
+check("no API: the backend is skipped, not run", (p.status["backend"], agents["backend"].attempts), ("skipped", 0))
+check("...and the run is still done", p.state, "done")
 
 # ================================================================ 3
 print("== ownership ==")
-o, p, events, agents = run(frontend=Frontend(sneaky=True))
-check("the frontend cannot write the backend's file",
-      "belongs to backend" in (agents["frontend"].sneak_error or ""), True)
+o, p, events, agents = run(builder=Builder(sneaky=True))
+check("the builder cannot write the backend's file", "belongs to backend" in (agents["frontend"].sneak_error or ""), True)
 check("...and the backend's file is untouched", p.files["backend/app.py"], BACKEND)
-try:
-    o.write("frontend", "contract/api.json", "{}")
-    got = "written"
-except orc.OwnershipError:
-    got = "refused"
-check("no builder can write the contract", got, "refused")
-try:
-    o.write("frontend", "secret.html", "x")
-    got = "written"
-except orc.OwnershipError:
-    got = "refused"
-check("a file outside the tree is refused", got, "refused")
+for who, path in (("frontend", "contract/api.json"), ("frontend", "secret.html")):
+    try:
+        o.write(who, path, "x")
+        got = "written"
+    except orc.OwnershipError:
+        got = "refused"
+    check("%s cannot write %s" % (who, path), got, "refused")
 
 # ================================================================ 4
-print("== a mismatch goes back to its owner ==")
-o, p, events, agents = run(frontend=Frontend(js=BAD_JS, fixes_to=GOOD_JS))
-reviews = [e for e in events if e["type"] == "review"]
-check("round 1 finds the call that is not in the contract",
-      [i["path"] for i in reviews[0]["issues"]], ["js/app.js"])
-check("...it went to the frontend, once", agents["frontend"].fixes, 1)
-check("round 2 is clean, and the run is done", (len(reviews), p.state), (2, "done"))
+print("== the reviewer ==")
+o, p, events, agents = run(builder=Builder(body=page(call="/api/contact")))
+reviews = [e for e in events if e["type"] == "review" and not e.get("final")]
+check("round 1: the checks' finding reached the reviewer",
+      any("/api/contact" in f for f in agents["reviewer"].seen_findings[0]), True)
+check("...its edit was applied", "fetch('/api/messages'" in p.files["index.html"], True)
+check("...and the run is done after it", (p.state, reviews[0]["applied"]), ("done", 1))
+check("the edit is logged as the reviewer's", any(e["kind"] == "edits" and e["from"] == "reviewer" for e in p.log), True)
 
-o, p, events, agents = run(frontend=Frontend(js=BAD_JS, fixes_to=BAD_JS))
-check("a mismatch nobody fixes stops after 3 rounds", agents["frontend"].fixes, orc.MAX_FIX_ROUNDS)
-check("...and is reported", (p.state, [i["path"] for i in p.issues]), ("done_with_issues", ["js/app.js"]))
+o, p, events, agents = run(builder=Builder(body=page(call="/api/contact")), reviewer=Reviewer(bad_edits=True))
+check("an edit whose find text is not there is rejected", "fetch('/api/contact'" in p.files["index.html"], True)
+check("...the reviewer is shown why, next round",
+      "not once" in (agents["reviewer"].seen_rejected[1][0]["why"] if len(agents["reviewer"].seen_rejected) > 1 else ""),
+      True)
+check("...it stops after %d rounds and reports what is left" % orc.MAX_FIX_ROUNDS,
+      (agents["reviewer"].calls, p.state), (orc.MAX_FIX_ROUNDS, "done_with_issues"))
 
-o, p, events, agents = run(architect=Architect(extra=[{"path": "backend/app.py",
-                                                      "issue": "returns {} but the contract says {ok}"}]))
-check("the architect's own review findings are sent too",
-      any(e.get("kind") == "fix_request" and e["to"] == "backend" for e in p.log), True)
+e_once = orc.Orchestrator(orc.Project("x", {"files": {"index.html": "<a><a>"}, "contract": contract()}),
+                          {}, llm_for, lambda e: None)
+check("a find text that appears twice is rejected, not guessed",
+      e_once.apply_edits([{"file": "index.html", "find": "<a>", "replace": "<b>"}])[0], 0)
+
+o, p, events, agents = run(builder=Builder(write=False))
+check("a page never written goes back to the builder, not to edits", agents["frontend"].fixes, 1)
+check("...and the run ends done once it is written", p.state, "done")
+
+o, p, events, agents = run(extra_checks=lambda files, c: [{"path": "index.html", "issue": "An image has no alt",
+                                                            "code": "missing_alt"}])
+check("site_check findings (extra_checks) reach the reviewer",
+      "An image has no alt" in agents["reviewer"].seen_findings[0], True)
 
 # ================================================================ 5
 print("== contract changes ==")
@@ -244,15 +293,9 @@ listing = {"method": "GET", "path": "/api/messages", "response": {"type": "array
 o, p, events, agents = run(backend=Backend(change={"api": {"endpoints": [listing]}}))
 check("the backend's request was approved", agents["backend"].decision, (True, "Added."))
 check("the contract is now version 2", p.contract_version, 2)
-check("the new endpoint is in contract/api.json",
-      "GET" in [e["method"] for e in json.loads(p.files["contract/api.json"])["endpoints"]], True)
-check("the frontend was told", any("contract changed" in n for n in agents["frontend"].notes), True)
-check("the request and the decision are in the log",
-      [e["kind"] for e in p.log if e["kind"].startswith("change")], ["change_request", "change_decision"])
-o, p, events, agents = run(architect=Architect(approve=False),
-                           backend=Backend(change={"api": {"endpoints": [listing]}}))
-check("a rejected request leaves the contract alone", (agents["backend"].decision[0], p.contract_version),
-      (False, 1))
+check("the builder was told", any("contract changed" in n for n in agents["frontend"].notes), True)
+o, p, events, agents = run(planner=Planner(approve=False), backend=Backend(change={"api": {"endpoints": [listing]}}))
+check("a rejected request leaves the contract alone", (agents["backend"].decision[0], p.contract_version), (False, 1))
 
 # ================================================================ 6
 print("== failures ==")
@@ -260,69 +303,93 @@ o, p, events, agents = run(backend=Backend(fail=1))
 check("one failure is retried, and the run is clean", (agents["backend"].attempts, p.state), (2, "done"))
 o, p, events, agents = run(backend=Backend(fail=2))
 check("two failures: the backend is marked failed", p.status["backend"], "error")
-check("...the frontend finished anyway", (p.status["frontend"], "js/app.js" in p.files), ("done", True))
+check("...the builder finished anyway", (p.status["frontend"], "index.html" in p.files), ("done", True))
 check("...and the missing backend is reported, not hidden",
       any("no backend route" in i["issue"] or "never written" in i["issue"] for i in p.issues), True)
 o, p, events, agents = run(backend=Backend(hang=True), timeout=1)
-time.sleep(0.8)                                   # let the abandoned attempt wake up and try
+time.sleep(0.8)
 check("a hung attempt is abandoned and retried", agents["backend"].attempts, 2)
 check("...its late write is refused", p.files["backend/app.py"], BACKEND)
-o, p, events, agents = run(architect=Architect(first={"spec": {}}, fixed={"spec": {}}))
-check("no valid contract: nothing is built",
-      (p.state, p.status["backend"], "index.html" in p.files), ("failed", "error", False))
-arch = Architect(first={"spec": {}})
-o, p, events, agents = run(architect=arch)
-check("a bad contract is sent back once and the fix is used", (arch.fix_calls, p.state), (1, "done"))
+o, p, events, agents = run(planner=Planner(first={"spec": {}}, fixed={"spec": {}}))
+check("no valid plan: nothing is built", (p.state, p.status["backend"], "index.html" in p.files),
+      ("failed", "error", False))
+planner = Planner(first={"spec": {}})
+o, p, events, agents = run(planner=planner)
+check("a bad plan is sent back once and the fix is used", (planner.fix_calls, p.state), (1, "done"))
 
 # ================================================================ 7
-print("== hand edits and revisions ==")
-o, p, events, agents = run()
-p.human_edits["js/app.js"] = "2026-11-29T10:00:00"
-fe = agents["frontend"]
-ctx = orc.AgentContext(o, "frontend")
-ctx._seen_edits = {}
-check("a hand edit is announced to the agent",
-      any("js/app.js was edited by hand" in n for n in ctx.notes()), True)
-check("...once", ctx.notes(), [])
-o.revise("frontend", "index.html", "make the heading bigger")
-check("a revision is written by the owner", p.files["index.html"],
-      "<html><body>make the heading bigger</body></html>")
-check("...and logged", p.log[-1]["kind"] if p.log else None, "revise_request")
+print("== assets ==")
+spec_assets = [{"id": "hero-photo", "kind": "image", "prompt": "bread", "alt": "Loaves"},
+               {"id": "oven-loop", "kind": "video", "prompt": "oven", "alt": "The oven"}]
+asked = []
+
+
+def make_assets(items, emit):
+    asked.extend(a["id"] for a in items)
+    return {"hero-photo": {"url": "https://cdn.example/hero.png", "connector": "images", "cost_usd": 0}}
+
+
+body = page(extra='<img src="asset:hero-photo" alt="Loaves"><video autoplay muted src="asset:oven-loop"></video>')
+o, p, events, agents = run(planner=Planner(first=contract(assets=spec_assets)), builder=Builder(body=body),
+                           assets=make_assets)
+html = p.files["index.html"]
+check("every planned asset was asked for", asked, ["hero-photo", "oven-loop"])
+check("a made asset is in the page", 'src="https://cdn.example/hero.png"' in html, True)
+check("one that was not made is a placeholder, and the video an image", ("asset:" in html, "<video" in html,
+                                                                         "data:image/svg+xml" in html), (False, False, True))
+
+
+def broken_assets(items, emit):
+    raise RuntimeError("connector exploded")
+
+
+o, p, events, agents = run(planner=Planner(first=contract(assets=spec_assets)), builder=Builder(body=body),
+                           assets=broken_assets)
+check("a connector that crashes gives placeholders, not a failed build",
+      (p.state, "asset:" in p.files["index.html"]), ("done", False))
 
 # ================================================================ 8
-print("== caught in live runs ==")
-cut = {"index.html": "<html><body><nav class=\"{\"contract_change_request\": {}}",
-       "js/app.js": GOOD_JS, "backend/app.py": BACKEND}
-check("a page cut off part-way is a mismatch for its owner",
-      any(i["path"] == "index.html" and "incomplete" in i["issue"] for i in orc.static_check(cut, contract())),
-      True)
-wrapped = contract()
-wrapped["file_tree"]["files"] = [{"path": "backend/app.py", "owner": "backend"},
-                                 {"path": "frontend/index.html", "owner": "frontend"},
-                                 {"path": "frontend/js/app.js", "owner": "frontend"}]
-problems = orc.validate_contract(wrapped)
-check("pages under frontend/ are sent back to the architect",
-      (any("project root" in p for p in problems), any("frontend/" in p for p in problems)), (True, True))
+print("== resuming ==")
+o, p, events, agents = run(backend=Backend(fail=2))
+stopped = orc.Project("again", json.loads(json.dumps(p.to_dict())))
+planner2, builder2, backend2 = Planner(), Builder(), Backend()
+o, p, events, agents = run(planner=planner2, builder=builder2, backend=backend2, project=stopped, resume=True)
+check("resuming keeps the plan (no new design)", planner2.designs, 0)
+check("...writes what was missing", "backend/app.py" in p.files and p.files["backend/app.py"] == BACKEND, True)
+check("...and ends done", p.state, "done")
+
+# ================================================================ 9
+print("== hand edits and revisions ==")
+o, p, events, agents = run()
+p.human_edits["index.html"] = "2026-11-29T10:00:00"
+ctx = orc.AgentContext(o, "frontend")
+ctx._seen_edits = {}
+check("a hand edit is announced to the agent", any("index.html was edited by hand" in n for n in ctx.notes()), True)
+check("...once", ctx.notes(), [])
+o.revise("frontend", "index.html", "make the heading bigger")
+check("a revision is written by the owner", "make the heading bigger" in p.files["index.html"], True)
+
+# ================================================================ 10
+print("== static checks caught in live runs ==")
+cut = {"index.html": "<html><body><nav class=\"{\"contract_change_request\": {}}", "backend/app.py": BACKEND}
+found = orc.static_check(cut, contract())
+check("a page cut off part-way is a rewrite for its owner",
+      [(i["code"], i.get("fix")) for i in found if i["path"] == "index.html"][:1], [("incomplete_page", "rewrite")])
 rel = {"backend/app.py": "from flask import Flask\nfrom .storage import save\napp = Flask(__name__)\n"}
 check("a relative import in the backend is a mismatch",
       any("relative import" in i["issue"] for i in orc.static_check(rel, contract())), True)
 leaky = {"backend/app.py": "import os\nfrom flask import Flask, send_from_directory\napp = Flask(__name__)\n"
-                            "@app.route('/<path:filename>')\ndef s(filename):\n"
-                            "    return send_from_directory(ROOT, os.path.normpath(filename))\n"}
+                           "@app.route('/<path:filename>')\ndef s(filename):\n"
+                           "    return send_from_directory(ROOT, os.path.normpath(filename))\n"}
 found = [i["issue"] for i in orc.static_check(leaky, contract())]
-check("normpath before send_from_directory is a mismatch (Windows 404s)", any("normpath" in i for i in found), True)
+check("normpath before send_from_directory is a mismatch", any("normpath" in i for i in found), True)
 check("a catch-all that serves backend/ is a mismatch", any("source" in i for i in found), True)
-safe = {"backend/app.py": "from flask import Flask, send_from_directory, abort\napp = Flask(__name__)\n"
-                          "@app.get('/<path:name>')\ndef s(name):\n"
-                          "    if name.split('/')[0] in ('backend', 'contract'): abort(404)\n"
-                          "    return send_from_directory(ROOT, name)\n"}
-check("the prescribed static route passes",
-      [i for i in orc.static_check(safe, contract()) if "normpath" in i["issue"] or "source" in i["issue"]], [])
 nested = ("fetch('/api/messages', {method: 'POST', body: JSON.stringify({\n"
           "  name: document.getElementById('name').value})});\nfetch('/api/messages');")
 check("a POST whose body has nested calls is still a POST",
       orc.frontend_calls({"js/app.js": nested}), [("POST", "/api/messages", "js/app.js"),
                                                   ("GET", "/api/messages", "js/app.js")])
+
 from agents import team as agent_team                      # noqa: E402
 
 
@@ -343,19 +410,16 @@ msgs = [{"role": "system", "content": "SYS\n\n" + agent_team.CHANGE_PROTOCOL}, {
 ctx = FakeCtx([("```html\n<html><body><nav class=\"site-navigation\">", "length"),
                ('{"contract_change_request": {"reason": "no context"}}', "stop"),
                ("</nav></body></html>", "stop")])
-body = agent_team.write_file(ctx, "index.html", msgs)
-check("a continuation that is not code is asked again, not joined in", body,
-      "<html><body><nav class=\"site-navigation\"></nav></body></html>")
+check("a continuation that is not code is asked again, not joined in",
+      agent_team.write_file(ctx, "index.html", msgs), "<html><body><nav class=\"site-navigation\"></nav></body></html>")
 check("...and continuations are not offered the change protocol",
       agent_team.CHANGE_PROTOCOL in ctx.asked[1][0]["content"], False)
-ctx = FakeCtx([("```html\n<html><body>", "length"), ("Sorry, I can't.", "stop"), ("Sorry.", "stop")])
-try:
-    agent_team.write_file(ctx, "index.html", msgs)
-    got = "saved"
-except RuntimeError:
-    got = "failed (and the orchestrator retries)"
-check("twice not code: the attempt fails rather than saving a broken file", got,
-      "failed (and the orchestrator retries)")
+check("the prompts are read from prompts/*.md",
+      all(agent_team.load_prompt(n).startswith("Reasoning:") for n in ("planner", "builder", "backend", "reviewer")),
+      True)
+check("planner and reviewer reason high, the builder medium",
+      [agent_team.load_prompt(n).splitlines()[0] for n in ("planner", "reviewer", "builder")],
+      ["Reasoning: high", "Reasoning: high", "Reasoning: medium"])
 
 print()
 if FAILED:

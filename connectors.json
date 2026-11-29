@@ -1,0 +1,15 @@
+{
+  "_help": "Remote MCP servers the website agents can use - see CONNECTORS.md. Set enabled to true and put the token in the environment variable named in token_env.",
+  "mcp_servers": [
+    {
+      "name": "example-mcp",
+      "url": "https://example.com/mcp",
+      "token_env": "EXAMPLE_MCP_TOKEN",
+      "description": "An example entry - switch on with enabled: true once the URL and token are real.",
+      "kinds": {"generate_image": "image"},
+      "paid": false,
+      "needs_approval": false,
+      "enabled": false
+    }
+  ]
+}

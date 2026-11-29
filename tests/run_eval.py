@@ -47,7 +47,19 @@ def build_one(site: dict, appmod, orc, team, site_check) -> dict:
             seen["assets"] += 1
             seen["cost"] += float(e.get("cost_usd") or 0)
 
-    o = orc.Orchestrator(project, team.team(search=appmod.websearch.search), appmod._agent_llm_for(emit), emit)
+    # As the app runs it: the HTML checks feed the reviewer (when this
+    # version has one), and assets come from the free connectors only -
+    # an eval never spends money or waits for an approval.
+    extra = getattr(site_check, "as_issues", None)
+    assets = None
+    if hasattr(appmod, "_workspace_assets"):
+        free = [c["name"] for c in appmod.plugins.listing() if not c["paid"] and c["available"]]
+        assets = appmod._workspace_assets("eval", "eval", {"connectors": free, "budget_usd": 0})
+    try:
+        o = orc.Orchestrator(project, team.team(search=appmod.websearch.search), appmod._agent_llm_for(emit),
+                             emit, extra_checks=extra, assets=assets)
+    except TypeError:                            # the version before the reviewer and assets
+        o = orc.Orchestrator(project, team.team(search=appmod.websearch.search), appmod._agent_llm_for(emit), emit)
     t0 = time.time()
     try:
         o.run()

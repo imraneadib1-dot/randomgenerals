@@ -51,8 +51,10 @@ def check(label, got, want):
 
 
 CONTRACT = {
-    "spec": {"title": "Crumb", "summary": "A bakery", "audience": "locals", "pages": [{"path": "index.html"}],
-             "features": ["contact form"], "style": "warm", "references": []},
+    "spec": {"brand": "Crumb", "tone": "warm", "audience": "locals", "summary": "A bakery",
+             "palette": {"accent": "#a0522d"}, "fonts": {"display": "Fraunces", "body": "Inter"},
+             "sections": [{"id": "hero", "heading": "Crumb Bakery"}, {"id": "contact", "heading": "Write to us"}],
+             "assets": []},
     "api": {"endpoints": [{"method": "POST", "path": "/api/messages", "summary": "save a message",
                            "request": {"type": "object", "properties": {"name": {"type": "string"},
                                                                         "message": {"type": "string"}}},
@@ -65,8 +67,6 @@ CONTRACT = {
         {"path": "backend/storage.py", "owner": "backend", "purpose": "SQLite"},
         {"path": "backend/app.py", "owner": "backend", "purpose": "routes"},
         {"path": "index.html", "owner": "frontend", "purpose": "the page"},
-        {"path": "css/styles.css", "owner": "frontend", "purpose": "styles"},
-        {"path": "js/app.js", "owner": "frontend", "purpose": "the form"},
     ]},
 }
 BODIES = {
@@ -74,11 +74,7 @@ BODIES = {
     "backend/app.py": "from flask import Flask, request\nfrom storage import save\napp = Flask(__name__)\n\n"
                       "@app.post('/api/messages')\ndef messages():\n    data = request.get_json(silent=True) or {}\n"
                       "    return {'ok': True}\n\nif __name__ == '__main__':\n    app.run()\n",
-    "index.html": "<!doctype html><html><head><link rel=\"stylesheet\" href=\"css/styles.css\"></head>"
-                  "<body><form id=\"contact\"></form><script src=\"js/app.js\"></script></body></html>",
-    "css/styles.css": ":root { --accent: #a0522d; }\nbody { font-family: Inter, sans-serif; }\n",
-    "js/app.js": "document.getElementById('contact').addEventListener('submit', async (e) => {\n"
-                 "  e.preventDefault();\n  await fetch('/api/messages', {method: 'POST', body: '{}'});\n});\n",
+    "index.html": '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Crumb</title><style>:root { --accent: #a0522d; } body { font-family: Inter, sans-serif; }</style></head><body><main><section id="hero"><h1>Crumb Bakery</h1><p>Bread at dawn.</p></section><section id="contact"><h2>Write to us</h2><form id="contact-form"><label for="n">Name</label><input id="n" name="name"><button>Send</button></form></section></main><script>document.getElementById("contact-form").addEventListener("submit", async (e) => { e.preventDefault(); await fetch("/api/messages", {method: "POST", body: "{}"}); });</script></body></html>',
 }
 CALLS = []
 
@@ -89,15 +85,15 @@ def fake_builder_llm(usage, use_gemma=False, prefer=None):
         yield ("wait", key, label, 3)                 # a rate-limit wait, as the real one yields
         if label == "contract":
             text = json.dumps(CONTRACT)
-        elif label == "integration review":
-            text = '{"mismatches": []}'
+        elif label == "review":
+            text = '{"edits": [], "done": true}'
         elif label.startswith("change"):
             text = '{"approve": true, "why": "fine"}'
         else:
             path = label.split(" ")[0]
             body = BODIES.get(path, "x" * 100)
             if any("bigger heading" in m["content"] for m in messages if m["role"] == "user"):
-                body = body.replace("<form", "<h1 class=\"big\">Crumb</h1><form")
+                body = body.replace("Crumb Bakery</h1>", "Crumb Bakery, bigger</h1>")
             text = "```\n" + body + "\n```"
         usage["tokens"] = usage.get("tokens", 0) + len(text) // 4
         usage["last_model"] = "%s:%s" % prefer if prefer else "fallback:model"
@@ -137,9 +133,9 @@ view = client.get("/api/workspaces/%s" % WS).get_json()
 check("every file in the tree was written", sorted(f for f in view["files"] if not f.startswith("contract/")),
       sorted(BODIES))
 check("files are tagged with the agent that wrote them",
-      {p: view["authors"][p] for p in ("backend/app.py", "js/app.js", "contract/api.json")},
-      {"backend/app.py": "backend", "js/app.js": "frontend", "contract/api.json": "architect"})
-check("every agent ends done", view["status"], {"architect": "done", "backend": "done", "frontend": "done"})
+      {p: view["authors"][p] for p in ("backend/app.py", "index.html", "contract/api.json")},
+      {"backend/app.py": "backend", "index.html": "frontend", "contract/api.json": "architect"})
+check("every agent ends done", view["status"], {"architect": "done", "backend": "done", "frontend": "done", "reviewer": "done"})
 check("no mismatches left", view["issues"], [])
 prefs = {c["label"]: c["prefer"] for c in CALLS}
 check("the architect asked its own model first",
@@ -148,7 +144,7 @@ check("AGENT_BACKEND_MODEL is honoured", prefs["backend/app.py"], ("openrouter",
 check("the frontend asked its own model first", prefs["index.html"], appmod._agent_model("frontend"))
 contract_prompt = next(c for c in CALLS if c["label"] == "contract")["messages"][1]["content"]
 check("the architect saw the web research", "https://example.com" in contract_prompt, True)
-js_prompt = next(c for c in CALLS if c["label"] == "js/app.js")["messages"][1]["content"]
+js_prompt = next(c for c in CALLS if c["label"] == "index.html")["messages"][1]["content"]
 check("the frontend was given the API contract and the tokens",
       ("/api/messages" in js_prompt, "design-tokens" in js_prompt), (True, True))
 
@@ -166,16 +162,16 @@ check("...and nothing once caught up",
       client.get("/api/workspaces/%s/events?after=%d" % (WS, events[-1]["id"])).get_json()["events"], [])
 
 charge = next(e for e in events if e["type"] == "charge")
-check("it was charged per agent", sorted(charge["per_agent"]), ["architect", "backend", "frontend"])
+check("it was charged per agent", sorted(charge["per_agent"]), ["architect", "backend", "frontend", "reviewer"])
 check("the balance went down by the charge", before - balance(), charge["credits"])
 rows = db.agent_usage_for(WS)
-check("usage is logged per agent per run", sorted(r["agent"] for r in rows), ["architect", "backend", "frontend"])
+check("usage is logged per agent per run", sorted(r["agent"] for r in rows), ["architect", "backend", "frontend", "reviewer"])
 check("...with the model each used",
       next(r["models"] for r in rows if r["agent"] == "backend"), "openrouter:deepseek/test-model")
 
 # ================================================================ 2
 print("== hand edits and revisions ==")
-edited = BODIES["index.html"].replace("<form", "<p>Fresh daily</p><form")
+edited = BODIES["index.html"].replace("<p>Bread at dawn.</p>", "<p>Bread at dawn. Fresh daily</p>")
 r = client.put("/api/workspaces/%s/files" % WS, json={"path": "index.html", "body": edited})
 check("a hand edit is saved", r.status_code, 200)
 view = client.get("/api/workspaces/%s" % WS).get_json()

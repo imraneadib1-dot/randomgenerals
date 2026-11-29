@@ -99,7 +99,9 @@ except Exception as _e:                       # noqa: BLE001
     brain_intent = None
 from agents import verifier as agent_verifier  # noqa: E402  code answers, run before trusted
 from agents import orchestrator as agent_orc  # noqa: E402  the three-agent website builder
-from agents import team as agent_team  # noqa: E402  ...and its architect, backend, frontend
+from agents import team as agent_team  # noqa: E402  ...its planner, builder, backend, reviewer
+from validators import site_check  # noqa: E402  checks on a page that need no model
+import plugins  # noqa: E402  connectors the website agents can use (plugins/registry.py)
 import mailer  # noqa: E402  verification email - see mailer.py
 
 # The local channel: Ollama, on this machine by default. No cloud call
@@ -10440,6 +10442,123 @@ def _agent_llm_for(emit):
     return llm_for
 
 
+# ---- assets for the website agents (plugins/) ----------------------------
+# The planner lists the images and videos a site needs; these are made
+# while the builder writes the page, and dropped into it afterwards
+# (agents/orchestrator.py resolve_assets). Free connectors just run. A
+# paid one (Higgsfield video...) is offered to the person with its price
+# first, runs only if they approve within APPROVAL_WAIT, only for Pro, and
+# only up to the build's spending limit. Anything that fails or is not
+# approved becomes a placeholder - a build never waits forever or crashes
+# on an asset.
+APPROVALS: dict[str, str] = {}              # workspace id -> pending | approved | declined
+APPROVAL_WAIT = 300                         # seconds
+ASSET_BUDGET_DEFAULT = float(os.environ.get("WORKSPACE_ASSET_BUDGET_USD") or 0.50)
+ASSET_BUDGET_MAX = float(os.environ.get("WORKSPACE_ASSET_BUDGET_MAX_USD") or 2.00)
+MAX_ASSETS = {"image": 6, "video": 2}
+
+
+def _public_url(url: str) -> str:
+    """A generated file's address that works outside this app too - in a
+    downloaded project, or a published site on its own domain."""
+    if url and url.startswith("/"):
+        base = (os.environ.get("PUBLIC_BASE_URL") or "https://" + PUBLISH_DOMAIN).rstrip("/")
+        return base + url
+    return url
+
+
+def _owner_plan(owner: str) -> str:
+    if owner in USERS:
+        return features.normalize_plan((USERS[owner].get("credits") or {}).get("plan"))
+    return features.normalize_plan((db.load_credits(owner) or {}).get("plan"))
+
+
+def _workspace_assets(ws_id: str, owner: str, settings: dict):
+    """The orchestrator's assets(spec_assets, emit) for one build."""
+    default_on = {c["name"] for c in plugins.listing() if c["default_on"]}
+    enabled = set(settings.get("connectors") or default_on)
+    budget = max(0.0, min(float(settings.get("budget_usd", ASSET_BUDGET_DEFAULT) or 0), ASSET_BUDGET_MAX))
+    paid_ok = _owner_plan(owner) == "pro"
+
+    def make(spec_assets: list[dict], emit) -> dict:
+        counts: dict[str, int] = {}
+        free_jobs, paid_jobs = [], []
+        for a in spec_assets:
+            kind = a.get("kind")
+            counts[kind] = counts.get(kind, 0) + 1
+            if counts[kind] > MAX_ASSETS.get(kind, 0):
+                continue
+            options = plugins.for_kind(kind, enabled)
+            free = [(c, t) for c, t in options if not c.paid]
+            paid = [(c, t) for c, t in options if c.paid] if paid_ok else []
+            if free:
+                free_jobs.append((a, free[0]))
+            elif paid:
+                c, t = paid[0]
+                paid_jobs.append((a, (c, t), c.estimate(t, {"prompt": a.get("prompt")})))
+            else:
+                emit({"type": "asset", "id": a["id"], "kind": kind, "status": "placeholder",
+                      "note": "No connector for %s is switched on%s." % (
+                          kind, "" if paid_ok else " (paid ones are for Pro)")})
+        # What fits the limit, cheapest first.
+        paid_jobs.sort(key=lambda j: j[2])
+        chosen, total = [], 0.0
+        for job in paid_jobs:
+            if total + job[2] <= budget + 1e-9:
+                chosen.append(job)
+                total += job[2]
+            else:
+                emit({"type": "asset", "id": job[0]["id"], "kind": job[0].get("kind"), "status": "placeholder",
+                      "note": "Over this build's $%.2f limit." % budget})
+        made: dict[str, dict] = {}
+        lock = threading.Lock()
+
+        def one(a, ct, approved=False):
+            c, t = ct
+            emit({"type": "asset", "id": a["id"], "kind": a.get("kind"), "status": "working",
+                  "connector": c.name})
+            out = plugins.run(c.name, t, {"prompt": a.get("prompt"), "ratio": "16:9", "size": "wide"},
+                              timeout=240, approved=approved)
+            if out.get("ok") and out.get("url"):
+                with lock:
+                    made[a["id"]] = {"url": _public_url(out["url"]), "connector": c.name,
+                                     "cost_usd": float(out.get("cost_usd") or 0)}
+                emit({"type": "asset", "id": a["id"], "kind": a.get("kind"), "status": "done",
+                      "connector": c.name, "cost_usd": float(out.get("cost_usd") or 0)})
+            else:
+                emit({"type": "asset", "id": a["id"], "kind": a.get("kind"), "status": "failed",
+                      "connector": c.name, "note": str(out.get("error") or "")[:200]})
+
+        threads = [threading.Thread(target=one, args=(a, ct), name="asset-" + a["id"]) for a, ct in free_jobs]
+        for th in threads:
+            th.start()
+        if chosen:
+            APPROVALS[ws_id] = "pending"
+            emit({"type": "approval", "status": "pending", "total_usd": round(total, 2), "budget_usd": budget,
+                  "items": [{"id": a["id"], "kind": a.get("kind"), "connector": ct[0].name,
+                             "usd": round(usd, 2), "prompt": str(a.get("prompt") or "")[:160]}
+                            for a, ct, usd in chosen]})
+            end = time.time() + APPROVAL_WAIT
+            while time.time() < end and APPROVALS.get(ws_id) == "pending":
+                time.sleep(1)
+            decision = APPROVALS.pop(ws_id, "declined")
+            decision = "declined" if decision == "pending" else decision
+            emit({"type": "approval", "status": decision})
+            if decision == "approved":
+                paid_threads = [threading.Thread(target=one, args=(a, ct, True)) for a, ct, _u in chosen]
+                for th in paid_threads:
+                    th.start()
+                threads += paid_threads
+            else:
+                for a, _ct, _u in chosen:
+                    emit({"type": "asset", "id": a["id"], "kind": a.get("kind"), "status": "placeholder",
+                          "note": "Not approved - a placeholder is used."})
+        for th in threads:
+            th.join(timeout=300)
+        return made
+    return make
+
+
 def _workspace_charge(ws_id, owner, run_id, before: dict, after: dict, state: str = "done") -> dict:
     """What a run cost, per agent: the tokens each wrote this run,
     priced like a reply in the code bay. Charged after the fact, down to
@@ -10493,11 +10612,15 @@ def _workspace_run(ws_id: str, owner: str, kind: str, args: dict) -> None:
         before = copy.deepcopy(project.usage)
         orch = agent_orc.Orchestrator(
             project, agent_team.team(search=websearch.search), _agent_llm_for(emit), emit,
-            save=lambda d: db.workspace_save(ws_id, d, now_iso()))
+            save=lambda d: db.workspace_save(ws_id, d, now_iso()),
+            # The HTML checks (validators/site_check.py) go to the reviewer,
+            # which must fix every one.
+            extra_checks=site_check.as_issues,
+            assets=_workspace_assets(ws_id, owner, (ws["project"].get("settings") or {})))
         if kind == "revise":
             orch.revise(args["agent"], args["path"], args["instruction"])
         else:
-            orch.run()
+            orch.run(resume=(kind == "resume"))
     except Exception as e:                              # noqa: BLE001
         app.logger.exception("[workspace %s] run failed", ws_id)
         if project is not None:
@@ -10507,8 +10630,12 @@ def _workspace_run(ws_id: str, owner: str, kind: str, args: dict) -> None:
     finally:
         try:
             if project is not None:
+                spent_usd = round(sum(float((a or {}).get("cost_usd") or 0)
+                                      for a in (project.assets or {}).values()), 4)
+                if spent_usd:
+                    app.logger.info("[workspace %s] connectors spent $%.2f", ws_id, spent_usd)
                 emit(dict(_workspace_charge(ws_id, owner, run_id, before, project.usage, project.state),
-                          type="charge"))
+                          type="charge", connector_usd=spent_usd))
         finally:
             with ACTIVE_WORKSPACES_LOCK:
                 ACTIVE_WORKSPACES.discard(ws_id)
@@ -10695,6 +10822,14 @@ def workspaces_route():
                                  "the next one starts."}), 409
     ws_id = uuid.uuid4().hex[:16]
     project = agent_orc.Project(text)
+    # The Connectors panel: which connectors this build may use, and what
+    # it may spend on paid ones. Unknown names are dropped.
+    known = {c["name"] for c in plugins.listing()}
+    chosen = payload.get("connectors")
+    project.settings = {
+        "connectors": [n for n in chosen if n in known] if isinstance(chosen, list) else None,
+        "budget_usd": max(0.0, min(float(payload.get("budget_usd") or ASSET_BUDGET_DEFAULT), ASSET_BUDGET_MAX)),
+    }
     db.workspace_create(ws_id, owner, text[:60], text, project.to_dict(), now_iso())
     position = _workspace_start(ws_id, owner, "build")
     return jsonify({"id": ws_id, "url": "/workspace/" + ws_id, "queue_position": position})
@@ -10785,6 +10920,53 @@ def workspace_revise(ws_id):
         return refused
     position = _workspace_start(ws_id, ws["owner_id"], "revise",
                                 {"agent": agent, "path": path, "instruction": instruction})
+    return jsonify({"ok": True, "queue_position": position})
+
+
+@app.route("/api/plugins", methods=["GET"])
+def plugins_route():
+    """The Connectors panel: every connector, whether it can run here and
+    why not, what it costs - and, for this person, whether a paid one is
+    open to them (Pro). No keys, ever."""
+    pro = _owner_plan(current_owner_id()) == "pro"
+    out = []
+    for c in plugins.listing():
+        c = dict(c)
+        c["locked"] = bool(c["paid"] and not pro)
+        out.append(c)
+    return jsonify({"connectors": out, "budget_usd": ASSET_BUDGET_DEFAULT, "budget_max_usd": ASSET_BUDGET_MAX,
+                    "pro": pro})
+
+
+@app.route("/api/workspaces/<ws_id>/approve", methods=["POST"])
+def workspace_approve(ws_id):
+    """Yes or no to the paid assets a running build is waiting on."""
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    if APPROVALS.get(ws_id) != "pending":
+        return jsonify({"error": "Nothing is waiting for approval."}), 409
+    payload = request.get_json(force=True, silent=True) or {}
+    APPROVALS[ws_id] = "approved" if payload.get("approve") is True else "declined"
+    return jsonify({"ok": True, "decision": APPROVALS[ws_id]})
+
+
+@app.route("/api/workspaces/<ws_id>/resume", methods=["POST"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def workspace_resume(ws_id):
+    """Carry on a build that stopped: the plan and the finished files are
+    kept, and only what is missing or cut off is written again."""
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    if ws["state"] not in ("failed", "interrupted", "done_with_issues"):
+        return jsonify({"error": "Only a build that stopped (or has issues left) can be resumed."}), 409
+    if _workspace_busy(ws["owner_id"]):
+        return jsonify({"error": "You already have a build going - it has to finish first."}), 409
+    refused = _workspace_credit_check()
+    if refused:
+        return refused
+    position = _workspace_start(ws_id, ws["owner_id"], "resume")
     return jsonify({"ok": True, "queue_position": position})
 
 

@@ -18,8 +18,10 @@
 
   const WS = document.body.dataset.ws || "";
   const MONACO = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min";
-  const AGENTS = ["architect", "backend", "frontend"];
-  const WHO = { architect: "Architect", backend: "Backend", frontend: "Frontend", you: "You" };
+  // Keys are the agents' ids (agents/orchestrator.py); people see the roles.
+  const AGENTS = ["architect", "frontend", "backend", "reviewer"];
+  const WHO = { architect: "Planner", backend: "Backend", frontend: "Builder", reviewer: "Reviewer",
+    you: "You", connectors: "Connectors" };
   const $app = document.getElementById("app");
 
   /* ---- small helpers ---------------------------------------------- */
@@ -53,6 +55,28 @@
      START SCREEN
      ================================================================ */
   async function startScreen() {
+    /* The Connectors panel: what this build may use. Paid ones ask before
+       spending, and only up to the limit set here. */
+    const panel = h("details", { class: "connectors" }, h("summary", { text: "Connectors for this build" }));
+    const budget = h("input", { type: "number", min: "0", step: "0.25", value: "0.50",
+      "aria-label": "Spending limit per build in US dollars" });
+    api("GET", "/api/plugins").then((data) => {
+      budget.max = String(data.budget_max_usd);
+      budget.value = String(data.budget_usd);
+      const list = h("div", { class: "connector-list" });
+      data.connectors.forEach((c) => {
+        const usable = c.available && !c.locked;
+        const box = h("input", { type: "checkbox", value: c.name, disabled: !usable });
+        box.checked = usable && c.default_on;
+        list.append(h("label", { class: "connector" + (usable ? "" : " is-off"), title: c.why || c.description },
+          box, h("span", { class: "connector-name", text: c.name }),
+          h("span", { class: "connector-desc", text: c.description }),
+          h("span", { class: "connector-tag", text: !c.available ? "not set up"
+            : c.locked ? "Pro" : c.paid ? "paid - asks first" : "free" })));
+      });
+      panel.append(list, h("label", { class: "connector-budget" },
+        h("span", { text: "Spending limit for paid connectors, per build ($)" }), budget));
+    }).catch(() => panel.append(h("p", { class: "muted", text: "Connectors could not be listed." })));
     const box = h("textarea", {
       placeholder: "Build a landing page for my bakery with a contact form that saves messages…",
       "aria-label": "What should the agents build?",
@@ -66,7 +90,11 @@
       msg.textContent = "Starting the agents…";
       msg.className = "muted";
       try {
-        const r = await api("POST", "/api/workspaces", { request: box.value });
+        const r = await api("POST", "/api/workspaces", {
+          request: box.value,
+          connectors: [...panel.querySelectorAll("input[type=checkbox]:checked")].map((i) => i.value),
+          budget_usd: Number(budget.value) || 0,
+        });
         location.href = r.url;
       } catch (e) {
         msg.textContent = e.message;
@@ -81,6 +109,7 @@
       h("p", { class: "sub", text: "An architect writes the plan and the contract, then a backend and a frontend agent build it side by side - and check each other's work." }),
       box,
       h("div", { class: "row" }, go, msg),
+      panel,
       h("div", { class: "agents-legend" },
         AGENTS.map((a) => h("span", {}, h("i", { class: "dot " + a }), WHO[a]))),
       h("h2", { text: "Your workspaces", style: "font-size:16px;margin:0 0 10px" }),
@@ -102,6 +131,7 @@
   const S = {
     view: null, lastEvent: 0, open: [], active: null, saved: {}, models: {},
     monaco: null, editor: null, doing: {}, log: [], polling: false, sideTab: "agents",
+    approval: null, assets: {},
   };
   let refs = {};
 
@@ -109,6 +139,9 @@
     const r = refs;
     r.title = h("div", { class: "title" });
     r.state = h("span", { class: "state" });
+    r.resume = h("button", { class: "btn", type: "button", text: "Resume", hidden: true,
+      title: "Carry on from where it stopped - the plan and finished files are kept",
+      onclick: resumeBuild });
     r.zip = h("a", { class: "btn", href: `/api/workspaces/${WS}/zip`, download: "" },
       h("span", { class: "label", text: "Download " }), ".zip");
     r.tree = h("div", { class: "tree", role: "tree", "aria-label": "Files" });
@@ -138,8 +171,11 @@
       onclick: () => showSide(t),
     }));
     r.sideTabs = sideTabs;
-    r.agentsBody = h("div", { class: "side-body" }, r.agents, r.summary,
-      h("div", { class: "section-title", text: "Integration review" }), r.issues,
+    r.approval = h("div");
+    r.assets = h("div", { class: "issues" });
+    r.agentsBody = h("div", { class: "side-body" }, r.approval, r.agents, r.summary,
+      h("div", { class: "section-title", text: "Images and videos" }), r.assets,
+      h("div", { class: "section-title", text: "What the checks found" }), r.issues,
       h("div", { class: "section-title", text: "Messages" }), r.log);
     r.previewBody = h("div", { class: "side-body", hidden: true },
       h("div", { class: "preview-wrap" }, r.previewNote, r.frame));
@@ -147,7 +183,7 @@
     r.panes = {
       files: h("section", { class: "pane", "aria-label": "Files" },
         h("div", { class: "pane-head", text: "Files" }), r.tree,
-        h("div", { class: "legend" }, ["architect", "backend", "frontend", "you"].map((a) =>
+        h("div", { class: "legend" }, ["architect", "frontend", "backend", "reviewer", "you"].map((a) =>
           h("span", {}, h("i", { class: "dot " + a }), WHO[a])))),
       code: h("section", { class: "pane", "aria-label": "Editor" }, r.tabs, r.emptyEditor, r.editorHost,
         h("div", { class: "ask" }, r.askWho, r.askInput, r.askBtn, r.saveBtn, r.askMsg)),
@@ -159,7 +195,7 @@
     r.mobile = mobile;
     $app.append(h("div", { class: "ide" },
       h("header", { class: "bar" }, h("a", { class: "btn", href: "/workspace", title: "All workspaces", text: "←" }),
-        r.title, r.state, r.zip),
+        r.title, r.state, r.resume, r.zip),
       mobile,
       h("div", { class: "main" }, r.panes.files, r.panes.code, r.panes.side)));
     showPane("code");
@@ -242,16 +278,74 @@
       return h("div", { class: "agent-card" },
         h("div", { class: "agent-head" }, h("i", { class: "dot " + a }), h("strong", { text: WHO[a] }),
           h("span", { class: "agent-status " + st, text: st })),
-        h("p", { class: "agent-doing", text: S.doing[a] || { architect: "Writes the spec and the contract, then reviews.",
-          backend: "Builds the API from the contract.", frontend: "Builds the pages from the contract." }[a] }),
+        h("p", { class: "agent-doing", text: S.doing[a] || {
+          architect: "Plans the site: sections, copy, colours, fonts, images, and the API.",
+          frontend: "Builds the page from the plan.",
+          backend: "Builds the server, when the site needs one.",
+          reviewer: "Checks the page and fixes what it finds." }[a] }),
         u ? h("p", { class: "agent-meta", text: `${u.calls} call${u.calls === 1 ? "" : "s"} · ${k(u.in)} in / ${k(u.out)} out tokens`
           + (u.models && u.models.length ? " · " + u.models.map((m) => m.split(":").pop()).join(", ") : "") }) : null);
     }));
     refs.summary.replaceChildren(...(S.summary ? [h("div", { class: "summary", text: S.summary })] : []));
+    renderApproval();
+    renderAssets();
+    refs.resume.hidden = !["failed", "interrupted", "done_with_issues"].includes(v.state);
     refs.log.replaceChildren(...S.log.slice(-60).reverse().map((m) => h("div", { class: "log-item" },
       h("span", { class: "from" }, h("i", { class: "dot " + (m.from in WHO ? m.from : "") }), m.from + " → " + m.to),
       h("span", { text: m.text }))));
     if (!S.log.length) refs.log.append(h("p", { class: "muted", style: "margin:0", text: "Nothing yet." }));
+  }
+
+  /* A paid connector waiting for a yes: what, from whom, for how much. */
+  function renderApproval() {
+    const a = S.approval;
+    if (!a) { refs.approval.replaceChildren(); return; }
+    const yes = h("button", { class: "btn primary", type: "button", text: `Approve $${a.total_usd.toFixed(2)}` });
+    const no = h("button", { class: "btn", type: "button", text: "Use placeholders" });
+    const decide = async (approve) => {
+      yes.disabled = no.disabled = true;
+      try {
+        await api("POST", `/api/workspaces/${WS}/approve`, { approve });
+        S.approval = null;
+        render();
+      } catch (e) {
+        yes.disabled = no.disabled = false;
+        refs.approval.append(h("p", { class: "error", text: e.message }));
+      }
+    };
+    yes.addEventListener("click", () => decide(true));
+    no.addEventListener("click", () => decide(false));
+    refs.approval.replaceChildren(h("div", { class: "approval" },
+      h("strong", { text: "Paid connectors want to run" }),
+      ...a.items.map((i) => h("p", { class: "muted", text: `${i.connector}: a ${i.kind} for "${i.id}" - about $${i.usd.toFixed(2)}` })),
+      h("p", { class: "muted", text: `Total about $${a.total_usd.toFixed(2)} (this build's limit is $${a.budget_usd.toFixed(2)}). Without a yes in 5 minutes, placeholders are used.` }),
+      h("div", { class: "row" }, yes, no)));
+  }
+
+  function renderAssets() {
+    const list = Object.values(S.assets);
+    const words = { working: "being made", done: "made", failed: "failed, placeholder used", placeholder: "placeholder" };
+    refs.assets.replaceChildren(...list.map((x) => h("div", { class: "issue" },
+      h("code", { text: x.id }), ` - ${x.kind || "asset"}: ${words[x.status] || x.status}`
+        + (x.connector ? ` (${x.connector})` : "")
+        + (x.cost_usd ? ` · $${Number(x.cost_usd).toFixed(2)}` : "") + (x.note ? ` - ${x.note}` : ""))));
+    if (!list.length) refs.assets.append(h("p", { class: "muted", style: "margin:0", text: "None asked for yet." }));
+  }
+
+  async function resumeBuild() {
+    refs.resume.disabled = true;
+    try {
+      await api("POST", `/api/workspaces/${WS}/resume`);
+      S.view.state = "running";
+      S.summary = "Picking up where it stopped.";
+      render();
+      poll();
+    } catch (e) {
+      S.summary = e.message;
+      render();
+    } finally {
+      refs.resume.disabled = false;
+    }
   }
 
   function renderIssues() {
@@ -539,6 +633,12 @@
         break;
       case "progress":
         S.doing[e.agent] = e.text;
+        break;
+      case "approval":
+        S.approval = e.status === "pending" ? e : null;
+        break;
+      case "asset":
+        S.assets[e.id] = e;
         break;
       case "message":
         S.log.push(e);

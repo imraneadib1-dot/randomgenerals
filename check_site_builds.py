@@ -104,7 +104,7 @@ def answer_normally(key, label, messages):
 
 def use(responder):
     CALLS.clear()
-    appmod._builder_llm = lambda usage, use_gemma=False: fake_llm(responder)
+    appmod._builder_llm = lambda usage, use_gemma=False, prefer=None: fake_llm(responder)
 
 
 # Nothing here is about photos or the review's fixes: no network for

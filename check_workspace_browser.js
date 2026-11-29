@@ -50,22 +50,22 @@ function check(label, ok, detail) {
     await page.waitForSelector(".state.done", { timeout: 60000 });
     check("the run ends done", true);
     const statuses = await page.$$eval(".agent-status", (els) => els.map((e) => e.textContent));
-    check("all three agents end done", statuses.join(",") === "done,done,done", statuses.join(","));
+    check("all four agents end done", statuses.join(",") === "done,done,done,done", statuses.join(","));
     const dots = await page.$$eval(".tree-file .dot", (els) => els.map((e) => e.className.replace("dot ", "")));
     check("every file has its author's dot",
       ["architect", "backend", "frontend"].every((a) => dots.includes(a)), dots.join(","));
     const usage = await page.$$eval(".agent-meta", (els) => els.length);
-    check("token usage is shown per agent", usage === 3, String(usage));
+    check("token usage is shown per agent", usage === 4, String(usage));
 
     // ---- the editor
     await page.waitForSelector(".monaco-editor", { timeout: 30000 });
     check("Monaco loads", true);
-    await page.click(".tree-file >> text=app.js");
+    await page.click(".tree-file >> text=app.py");
     await page.waitForTimeout(300);
     const tabs = await page.$$eval(".tab .name", (els) => els.map((e) => e.textContent));
-    check("files open in tabs", tabs.includes("app.js") && tabs.includes("index.html"), tabs.join(","));
-    const shown = await page.evaluate(() => window.monaco.editor.getModels().find((m) => m.uri.path === "/js/app.js").getValue());
-    check("the tab shows the file", shown.includes("fetch('/api/messages'"));
+    check("files open in tabs", tabs.includes("app.py") && tabs.includes("index.html"), tabs.join(","));
+    const shown = await page.evaluate(() => window.monaco.editor.getModels().find((m) => m.uri.path === "/backend/app.py").getValue());
+    check("the tab shows the file", shown.includes("@app.post('/api/messages')"));
     await page.screenshot({ path: path.join(SHOTS, "2-editor.png") });
 
     // ---- the preview, against the contract
@@ -89,11 +89,11 @@ function check(label, ok, detail) {
     await page.screenshot({ path: path.join(SHOTS, "3-preview.png") });
 
     // ---- a hand edit
-    await page.click(".tree-file >> text=styles.css");
+    await page.click(".tree-file >> text=index.html");
     await page.waitForTimeout(300);
     await page.evaluate(() => {
-      const m = window.monaco.editor.getModels().find((x) => x.uri.path === "/css/styles.css");
-      m.setValue(m.getValue() + "\n/* my own tweak */\n");
+      const m = window.monaco.editor.getModels().find((x) => x.uri.path === "/index.html");
+      m.setValue(m.getValue().replace("</main>", "<!-- my own tweak --></main>"));
     });
     await page.waitForTimeout(200);
     check("an unsaved edit is marked on its tab", (await page.$$(".tab.dirty")).length === 1);
@@ -101,8 +101,8 @@ function check(label, ok, detail) {
     await page.keyboard.press("Control+S");
     await page.waitForSelector(".tab.dirty", { state: "detached", timeout: 5000 });
     const saved = await page.evaluate(async (wid) => (await (await fetch("/api/workspaces/" + wid)).json()), id);
-    check("Ctrl+S saves it as yours", saved.authors["css/styles.css"] === "you"
-      && saved.files["css/styles.css"].includes("my own tweak"));
+    check("Ctrl+S saves it as yours", saved.authors["index.html"] === "you"
+      && saved.files["index.html"].includes("my own tweak"));
     check("...and its dot turns to yours",
       (await page.$eval(".tree-file.active .dot", (e) => e.className)).includes("you"));
 
