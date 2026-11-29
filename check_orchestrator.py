@@ -296,6 +296,11 @@ cut = {"index.html": "<html><body><nav class=\"{\"contract_change_request\": {}}
 check("a page cut off part-way is a mismatch for its owner",
       any(i["path"] == "index.html" and "incomplete" in i["issue"] for i in orc.static_check(cut, contract())),
       True)
+nested = ("fetch('/api/messages', {method: 'POST', body: JSON.stringify({\n"
+          "  name: document.getElementById('name').value})});\nfetch('/api/messages');")
+check("a POST whose body has nested calls is still a POST",
+      orc.frontend_calls({"js/app.js": nested}), [("POST", "/api/messages", "js/app.js"),
+                                                  ("GET", "/api/messages", "js/app.js")])
 from agents import team as agent_team                      # noqa: E402
 
 

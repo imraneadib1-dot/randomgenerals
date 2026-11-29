@@ -10517,6 +10517,15 @@ def _workspace_credit_check():
     return None
 
 
+@app.route("/workspace")
+@app.route("/workspace/<ws_id>")
+def workspace_page(ws_id=None):
+    """The agent workspace: start screen, or one project live. The page
+    asks the API for everything, so an id that is not the caller's shows
+    its own "Not found" from the 404 the API gives."""
+    return render_template("workspace.html", ws_id=ws_id or "")
+
+
 @app.route("/api/workspaces", methods=["GET", "POST"])
 @limited("chat", LIMIT_CHAT, key=_limit_key_account)
 def workspaces_route():

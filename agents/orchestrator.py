@@ -557,7 +557,7 @@ class Orchestrator:
 
 
 # ---------------------------------------------------------------- the static check
-_FETCH = re.compile(r"""fetch\(\s*([`'"])([^`'"]+)\1\s*(?:,\s*\{([^)]{0,400}?)\})?""", re.S)
+_FETCH = re.compile(r"""fetch\(\s*([`'"])([^`'"]+)\1""")
 _METHOD = re.compile(r"""method\s*:\s*['"]([A-Za-z]+)['"]""")
 _ROUTE = re.compile(r"""@\w+\.(route|get|post|put|patch|delete)\(\s*[rbu]?["']([^"']+)["']([^)]*)\)""")
 
@@ -585,12 +585,19 @@ def frontend_calls(files: dict[str, str]) -> list[tuple[str, str, str]]:
     for name, src in files.items():
         if not (name.endswith((".js", ".html")) and not name.startswith(("backend/", "contract/"))):
             continue
-        for _q, url, opts in _FETCH.findall(src or ""):
+        src = src or ""
+        for found in _FETCH.finditer(src):
+            url = found.group(2)
             path = re.sub(r"\$\{[^}]*\}", "{x}", url.split("?")[0])
             path = re.sub(r"^https?://[^/]+", "", path)
             if not path.lstrip("./").startswith("api/"):
                 continue
-            m = _METHOD.search(opts or "")
+            # The options object can hold anything - JSON.stringify({...}),
+            # getElementById(...) - so no pattern can find its end. Look
+            # for `method:` in what follows, up to the next fetch.
+            rest = src[found.end():found.end() + 600]
+            nxt = rest.find("fetch(")
+            m = _METHOD.search(rest[:nxt] if nxt != -1 else rest)
             out.append(((m.group(1) if m else "GET").upper(), "/" + path.lstrip("./"), name))
     return out
 
