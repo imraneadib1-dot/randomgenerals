@@ -334,6 +334,32 @@ function check(label, ok, detail) {
   check("and the card goes", (await page.evaluate(() => document.querySelectorAll(".clip-card").length)) === 0);
   check("no errors in the studio", errors.length === 0, errors.slice(-3).join(" | "));
 
+  // ---- the two quick actions above the message box
+  await page.goto(URL, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#quickGenius", { timeout: 10000 });
+  await page.waitForTimeout(800);
+  await page.click("#quickGenius");
+  await page.waitForTimeout(300);
+  const genius = await page.evaluate(() => ({
+    on: document.getElementById("quickGenius").classList.contains("is-on"),
+    deep: document.getElementById("strengthToggle").getAttribute("aria-checked"),
+    bay: document.querySelector(".bay-btn[aria-selected='true']")?.dataset.bay,
+  }));
+  check("Coding genius switches to the Code bay", genius.bay === "code", genius.bay);
+  check("...with Deep mode on", genius.deep === "true", genius.deep);
+  check("...and shows it is on", genius.on);
+  await page.screenshot({ path: require("path").join(require("os").tmpdir(), "quick-actions.png") });
+  await page.click("#quickGenius");
+  await page.waitForTimeout(200);
+  check("pressing it again goes back to Quick",
+    (await page.getAttribute("#strengthToggle", "aria-checked")) === "false"
+    && !(await page.evaluate(() => document.getElementById("quickGenius").classList.contains("is-on"))));
+  await page.fill("#messageInput", "a site for my bakery");
+  await page.click("#quickWebsite");
+  await page.waitForURL(/\/workspace\?q=/, { timeout: 10000 }).catch(() => {});
+  check("Website building opens the workspace with what was typed",
+    (await page.inputValue("textarea").catch(() => "")) === "a site for my bakery", page.url());
+
   for (const n of [...new Set(notes)]) console.log("    note: %s", n);
 
   await browser.close();

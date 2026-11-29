@@ -57,6 +57,8 @@
       placeholder: "Build a landing page for my bakery with a contact form that saves messages…",
       "aria-label": "What should the agents build?",
     });
+    // From the chat's "Website building" button: what was typed there.
+    box.value = new URLSearchParams(location.search).get("q") || "";
     const msg = h("p", { class: "muted" });
     const go = h("button", { class: "btn primary", type: "button", text: "Build it" });
     go.addEventListener("click", async () => {

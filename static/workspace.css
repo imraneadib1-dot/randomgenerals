@@ -1936,6 +1936,49 @@ html[data-motion="reduced"] .artifact-inner {
   outline: 1px dashed var(--ws-glass-border-strong);
   outline-offset: -1px;
 }
+/* Quick actions above the message box (static/js/quickactions.js). */
+.quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 768px;              /* lined up with the message box under it */
+  margin: 0 auto 8px;
+}
+.main.is-empty .quick-actions {
+  max-width: 720px;
+}
+.quick-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-glass-border);
+  background: var(--ws-glass);
+  color: var(--ws-ink-2);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 200ms var(--ws-ease), background 200ms var(--ws-ease),
+    border-color 200ms var(--ws-ease);
+}
+.quick-action:hover {
+  color: var(--ws-ink);
+  background: var(--ws-hover);
+  border-color: var(--ws-glass-border-strong);
+}
+.quick-action:focus-visible {
+  outline: 2px solid var(--ws-ink-2);
+  outline-offset: 2px;
+}
+.quick-action.is-on {
+  color: var(--ws-on-primary);
+  background: var(--ws-primary);
+  border-color: transparent;
+}
+
 /* A published site's own domain (static/js/sites.js). */
 .site-domain {
   display: flex;

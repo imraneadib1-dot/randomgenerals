@@ -36,6 +36,7 @@ import { mountSlashMenu } from "./slashmenu.js";
 import { mountProjects } from "./projects.js";
 import { mountSearch } from "./search.js";
 import { mountHome } from "./home.js";
+import { mountQuickActions } from "./quickactions.js";
 import { boot } from "./boot.js";
 import { installErrorReporting } from "./toast.js";
 
@@ -74,6 +75,7 @@ mountSlashMenu();
 mountProjects();
 mountSearch();
 mountHome();
+mountQuickActions();
 
 // Anything nobody caught becomes a toast, not a console line.
 installErrorReporting();
