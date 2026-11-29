@@ -10397,10 +10397,16 @@ def _agent_llm_for(emit):
     return llm_for
 
 
-def _workspace_charge(ws_id, owner, run_id, before: dict, after: dict) -> dict:
+def _workspace_charge(ws_id, owner, run_id, before: dict, after: dict, state: str = "done") -> dict:
     """What a run cost, per agent: the tokens each wrote this run,
     priced like a reply in the code bay. Charged after the fact, down to
-    zero, never below (db.debit_to_floor), and logged per agent."""
+    zero, never below (db.debit_to_floor), and logged per agent.
+
+    Only a run that FINISHED is charged - the rule every reply here
+    follows: a failed or interrupted build gave the person nothing, so it
+    costs them nothing (the tokens are still logged; they are ours to
+    pay). A live run that died on Groq's daily limit charged 100."""
+    billable = state in ("done", "done_with_issues")
     per_agent, total = {}, 0
     for agent, u in after.items():
         b = before.get(agent) or {}
@@ -10409,13 +10415,15 @@ def _workspace_charge(ws_id, owner, run_id, before: dict, after: dict) -> dict:
             continue
         t_in = int(u.get("in", 0)) - int(b.get("in", 0))
         t_out = int(u.get("out", 0)) - int(b.get("out", 0))
-        credits = usage_based_cost(t_out, "code")
+        credits = usage_based_cost(t_out, "code") if billable else 0
         per_agent[agent] = {"calls": calls, "in": t_in, "out": t_out, "credits": credits,
                             "models": u.get("models") or []}
         total += credits
     charged, balance = db.debit_to_floor(owner, total) if total else (0, None)
     if charged or total:
         db.note_usage(owner, charged, tokens=sum(a["out"] for a in per_agent.values()))
+    elif per_agent:
+        app.logger.info("[workspace %s] not charged: the run ended %s", ws_id, state)
     if balance is not None and owner in USERS:
         with CREDITS_LOCK:               # keep the signed-in cache in step with the table
             USERS[owner]["credits"]["balance"] = balance
@@ -10456,7 +10464,8 @@ def _workspace_run(ws_id: str, owner: str, kind: str, args: dict) -> None:
     finally:
         try:
             if project is not None:
-                emit(dict(_workspace_charge(ws_id, owner, run_id, before, project.usage), type="charge"))
+                emit(dict(_workspace_charge(ws_id, owner, run_id, before, project.usage, project.state),
+                          type="charge"))
         finally:
             with ACTIVE_WORKSPACES_LOCK:
                 ACTIVE_WORKSPACES.discard(ws_id)

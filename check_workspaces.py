@@ -216,6 +216,38 @@ v = client.get("/api/workspaces/lostws0000000001").get_json()
 check("a run the server lost reads as interrupted", (v["state"], v["status"]["backend"]),
       ("interrupted", "error"))
 
+# ================================================================ 4
+print("== a build that fails ==")
+
+
+CALLS_MADE = []
+
+
+def failing_builder_llm(usage, use_gemma=False, prefer=None):
+    # As in the live failure: a call or two answers (and is paid for, by
+    # us), then the provider's daily limit stops the rest.
+    def llm(key, label, messages, max_tokens, effort, small):
+        yield ("tick",)
+        CALLS_MADE.append(label)
+        if len(CALLS_MADE) == 1:
+            usage["tokens"] = usage.get("tokens", 0) + 800
+            usage["last_model"] = "fake:model"
+            return "this is not a contract", "stop"
+        raise RuntimeError("Groq's free daily limit is used up for now")
+    return llm
+
+
+appmod._builder_llm = failing_builder_llm
+before = balance()
+r = client.post("/api/workspaces", json={"request": "Build a page that will never get a contract."})
+FAILWS = r.get_json()["id"]
+check("it ends failed", wait_for(FAILWS), "failed")
+charge = [e for e in client.get("/api/workspaces/%s/events?after=0" % FAILWS).get_json()["events"]
+          if e["type"] == "charge"][0]
+check("a failed build costs the person nothing", (charge["credits"], before - balance()), (0, 0))
+check("...though what it spent is still logged",
+      sum(r["tokens_out"] for r in db.agent_usage_for(FAILWS)) > 0, True)
+
 print()
 shutil.rmtree(WORK, ignore_errors=True)
 if FAILED:

@@ -558,7 +558,9 @@
         else if (e.state === "running") S.summary = "";
         break;
       case "charge":
-        S.summary = (S.summary ? S.summary + " " : "") + `Used ${e.credits} credit${e.credits === 1 ? "" : "s"}.`;
+        S.summary = (S.summary ? S.summary + " " : "") + (e.credits
+          ? `Used ${e.credits} credit${e.credits === 1 ? "" : "s"}.`
+          : "No credits used - you only pay for a build that finishes.");
         break;
       default:
         break;
