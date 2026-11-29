@@ -145,8 +145,18 @@ def validate_contract(c: Any) -> list[str]:
                             % (path, owner))
     if endpoints and not any(str(f.get("owner")) == "backend" for f in files if isinstance(f, dict)):
         problems.append("The API has endpoints but no file is given to the backend.")
-    if not any(str(f.get("path", "")).endswith(".html") for f in files if isinstance(f, dict)):
-        problems.append("file_tree needs at least one .html page for the frontend.")
+    paths_listed = [str(f.get("path", "")) for f in files if isinstance(f, dict)]
+    # The backend serves the project root, and a published site starts at
+    # its index.html: a live run put the pages under frontend/ and the
+    # backend it was given served a 404 for "/".
+    if "index.html" not in paths_listed:
+        problems.append("file_tree must have index.html at the project root (not inside a folder) - "
+                        "the backend serves the root and the site opens there.")
+    wrapped = sorted({p.split("/")[0] for p in paths_listed
+                      if p.split("/")[0] in ("frontend", "client", "public", "src", "static", "www")})
+    if wrapped:
+        problems.append("Put the frontend's files at the project root (index.html, css/, js/), "
+                        "not under %s/." % wrapped[0])
     return problems
 
 
@@ -638,6 +648,14 @@ def static_check(files: dict[str, str], contract: dict) -> list[dict]:
     for path in owned:
         if path and path not in files:
             issues.append({"path": path, "issue": "%s is in the file tree but was never written." % path})
+    # The project runs as `python backend/app.py`, where a relative import
+    # has no package to be relative to - a live run's backend never started.
+    for name, src in files.items():
+        if name.startswith("backend/") and name.endswith(".py") and re.search(
+                r"^\s*from\s+\.\w*\s+import\b", src or "", re.M):
+            issues.append({"path": name, "issue": "%s uses a relative import (from .x import ...), which fails "
+                                                  "when the app is run as `python backend/app.py`. Import sibling "
+                                                  "modules directly: `from storage import ...`." % name})
     # A page that loads a stylesheet or script the project does not have,
     # or that stops part-way (a reply cut off, or something not HTML
     # joined into it - both seen in live runs).

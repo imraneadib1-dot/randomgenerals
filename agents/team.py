@@ -123,7 +123,7 @@ def _not_code(text: str) -> bool:
 # ================================================================ architect
 ARCHITECT_SYSTEM = """You are the ARCHITECT of a three-agent team building a website: you, a backend engineer and a frontend engineer. You write the spec and the CONTRACT both engineers build from. They work at the same time without talking, so the contract must leave nothing to guess: every endpoint with exact paths, methods, request and response JSON schemas and errors; every entity and field; every design token; every file and who owns it.
 
-Stack, fixed: the backend is Python + Flask (backend/app.py, plus backend/storage.py for SQLite persistence; more backend/*.py only if truly needed). The frontend is plain HTML, CSS and modern JavaScript (no build step, no framework): index.html (more pages only if the request needs them), css/styles.css, js/app.js. All API paths start with /api/. The backend also serves the frontend files, so the frontend calls the API with relative paths like fetch('/api/messages').
+Stack, fixed: the backend is Python + Flask (backend/app.py, plus backend/storage.py for SQLite persistence; more backend/*.py only if truly needed). The frontend is plain HTML, CSS and modern JavaScript (no build step, no framework) AT THE PROJECT ROOT, never in a frontend/ folder: index.html (more pages only if the request needs them), css/styles.css, js/app.js. All API paths start with /api/. The backend also serves the frontend files, so the frontend calls the API with relative paths like fetch('/api/messages').
 
 Ownership: backend/* is the backend's, everything else the frontend's. Keep it to the files the site needs (usually 4-8)."""
 
@@ -299,6 +299,7 @@ class Backend(_Builder):
 
 Rules:
 - backend/app.py defines `app = Flask(__name__)` at module level and ends with `if __name__ == "__main__":` starting it on PORT from the environment (default 8000).
+- It is run as `python backend/app.py`: import sibling modules directly (`from storage import save_message`), never with a relative import (`from .storage`).
 - It also serves the frontend: GET / returns index.html and other files are served from the project root (one level above backend/), but never backend/ or contract/ files.
 - Persistence in SQLite at STORAGE_DIR (env, default backend/data), tables created at import time or on first use, parameterised queries only.
 - Read JSON bodies with request.get_json(silent=True); return JSON errors as the contract's errors say; add a simple per-IP rate limit on write endpoints and basic security headers.

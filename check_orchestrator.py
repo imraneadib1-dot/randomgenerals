@@ -296,6 +296,16 @@ cut = {"index.html": "<html><body><nav class=\"{\"contract_change_request\": {}}
 check("a page cut off part-way is a mismatch for its owner",
       any(i["path"] == "index.html" and "incomplete" in i["issue"] for i in orc.static_check(cut, contract())),
       True)
+wrapped = contract()
+wrapped["file_tree"]["files"] = [{"path": "backend/app.py", "owner": "backend"},
+                                 {"path": "frontend/index.html", "owner": "frontend"},
+                                 {"path": "frontend/js/app.js", "owner": "frontend"}]
+problems = orc.validate_contract(wrapped)
+check("pages under frontend/ are sent back to the architect",
+      (any("project root" in p for p in problems), any("frontend/" in p for p in problems)), (True, True))
+rel = {"backend/app.py": "from flask import Flask\nfrom .storage import save\napp = Flask(__name__)\n"}
+check("a relative import in the backend is a mismatch",
+      any("relative import" in i["issue"] for i in orc.static_check(rel, contract())), True)
 nested = ("fetch('/api/messages', {method: 'POST', body: JSON.stringify({\n"
           "  name: document.getElementById('name').value})});\nfetch('/api/messages');")
 check("a POST whose body has nested calls is still a POST",
