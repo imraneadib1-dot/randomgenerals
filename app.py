@@ -3,6 +3,8 @@ from flask import (Flask, render_template, request, Response, jsonify,
                    send_from_directory, send_file)
 from flask.sessions import SecureCookieSessionInterface
 from dotenv import load_dotenv
+import faulthandler
+import signal
 import hashlib
 import hmac
 import importlib.util
@@ -37,6 +39,17 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # check confirms it, and the app still behaves as though nothing is
 # configured.
 load_dotenv()
+
+# A FROZEN WORKER SAYS WHERE IT WAS. On 2026-11-29 the worker spun one CPU
+# for five minutes, logged nothing, and was killed by gunicorn's timeout -
+# with no trace of what it was doing, because Python stuck inside one long
+# C call (a regex, say) runs no Python code at all, handlers included.
+# faulthandler's handlers are C: when gunicorn sends a frozen worker
+# SIGABRT before killing it, every thread's stack goes to the journal.
+# `kill -USR2 <worker pid>` prints the same on demand, without stopping it.
+faulthandler.enable()
+if hasattr(signal, "SIGUSR2"):
+    faulthandler.register(signal.SIGUSR2, all_threads=True, chain=False)
 
 import db  # noqa: E402  SQLite persistence - see db.py for the schema and why
 import websearch  # noqa: E402  keyless web search - see websearch.py
@@ -5808,7 +5821,14 @@ def _boot_probes():
     In that order, and in one thread. The vision probe can take a minute
     and a half on hardware that cannot do it, and running it first would
     delay the warm-up that every ordinary request depends on.
+
+    NOT where Groq is the only channel (the live server): nothing is ever
+    sent to the local model there, and on its two cores the warm-up ran
+    the model at 180% CPU for a minute after every restart and deploy -
+    starving the site it was meant to speed up. LOCAL_WARMUP=1 forces it.
     """
+    if _groq_only() and os.environ.get("LOCAL_WARMUP", "").strip() != "1":
+        return
     _warm_providers()
     _probe_vision_speed()
 
