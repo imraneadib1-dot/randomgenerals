@@ -5614,6 +5614,18 @@ def _openrouter_model_for(mode: str) -> str | None:
     return names[0]
 
 
+def _paid_rescue(provider: str) -> list[tuple[str, str]]:
+    """The last one asked when every Groq model is full: Claude (pip 2),
+    on the paid key. Groq's free tier allows 8,000 tokens a minute for
+    the whole site, and when it ran out people were told "busy, send
+    that again" while a working model sat unused. Bounded by
+    ANTHROPIC_DAILY_USD (anthropic_api.ready() turns it off for the rest
+    of the day once that is spent), so a rescue can never become a bill."""
+    if provider != "anthropic" and anthropic_api.ready():
+        return [("anthropic", anthropic_api.model_id())]
+    return []
+
+
 def _failover_chain(provider: str, mode: str) -> list[tuple[str, str]]:
     """Who to ask next when `provider` refuses before its first chunk.
 
@@ -5642,9 +5654,9 @@ def _failover_chain(provider: str, mode: str) -> list[tuple[str, str]]:
         # DeepSeek or Gemma refused (no credit, a rate limit, an outage,
         # an empty reply): Groq's main model takes it, then Groq's others.
         main = _groq_model_for(mode) or ""
-        return ([("groq", main)] if main else []) + _groq_fallbacks(main)
+        return ([("groq", main)] if main else []) + _groq_fallbacks(main) + _paid_rescue(provider)
     if _groq_only():
-        return _groq_fallbacks(_groq_model_for(mode) or "")
+        return _groq_fallbacks(_groq_model_for(mode) or "") + _paid_rescue(provider)
     chain: list[tuple[str, str]] = []
     if provider in ("ollama", "openrouter", "groq"):
         engine_model = _pip_model_for(mode)
@@ -9592,6 +9604,10 @@ def _builder_llm(usage: dict, use_gemma: bool = False, prefer: tuple | None = No
         # rest stay behind it as fallbacks, exactly as for a chat build.
         if prefer and prefer[1]:
             order = [tuple(prefer)] + [o for o in order if o[1] != prefer[1]]
+        # Last of all, Claude on the paid key: a build that every free
+        # model has refused finishes there instead of failing (bounded by
+        # ANTHROPIC_DAILY_USD - see _paid_rescue).
+        order += [o for o in _paid_rescue("") if o not in order]
         order = [o for o in order if o[1] not in daily_out
                  and not (o[0] == "openrouter" and not openrouter_api.is_free(o[1])
                           and not openrouter_api.has_credit())
