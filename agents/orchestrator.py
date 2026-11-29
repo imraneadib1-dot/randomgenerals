@@ -178,6 +178,10 @@ class Project:
         self.human_edits: dict[str, str] = dict(d.get("human_edits") or {})
         self.issues: list[dict] = list(d.get("issues") or [])
         self.state: str = d.get("state", "new")
+        # What each agent has already been told (contract version, hand
+        # edits), kept across runs: an edit made between two runs is news
+        # to the agent at the next one.
+        self.seen: dict[str, dict] = dict(d.get("seen") or {})
 
     def owners(self) -> dict[str, str]:
         out = {p: "architect" for p in CONTRACT_FILES.values()}
@@ -190,7 +194,8 @@ class Project:
         return {"request": self.request, "files": self.files, "authors": self.authors,
                 "contract": self.contract, "contract_version": self.contract_version,
                 "status": self.status, "log": self.log[-200:], "usage": self.usage,
-                "human_edits": self.human_edits, "issues": self.issues, "state": self.state}
+                "human_edits": self.human_edits, "issues": self.issues, "state": self.state,
+                "seen": self.seen}
 
 
 # ---------------------------------------------------------------- what an agent sees
@@ -203,8 +208,9 @@ class AgentContext:
         self.orch = orch
         self.agent = agent
         self.cancelled = False
-        self._seen_version = orch.project.contract_version
-        self._seen_edits = dict(orch.project.human_edits)
+        seen = orch.project.seen.get(agent) or {}
+        self._seen_version = seen.get("version", orch.project.contract_version)
+        self._seen_edits = dict(seen.get("edits") or {})
 
     def _alive(self):
         if self.cancelled:
@@ -269,6 +275,7 @@ class AgentContext:
                     out.append("%s was edited by hand. Keep those edits: change only what "
                                "you must, around them." % path)
             self._seen_edits = dict(p.human_edits)
+            p.seen[self.agent] = {"version": self._seen_version, "edits": dict(self._seen_edits)}
         return out
 
     def human_edited(self) -> list[str]:
@@ -624,4 +631,16 @@ def static_check(files: dict[str, str], contract: dict) -> list[dict]:
     for path in owned:
         if path and path not in files:
             issues.append({"path": path, "issue": "%s is in the file tree but was never written." % path})
+    # A page that loads a stylesheet or script the project does not have.
+    for name, src in files.items():
+        if not name.endswith(".html") or name.startswith(("backend/", "contract/")):
+            continue
+        base = name.rsplit("/", 1)[0] + "/" if "/" in name else ""
+        for ref in re.findall(r"""<(?:link|script)\b[^>]*?(?:href|src)\s*=\s*["']([^"'#?]+)""", src or ""):
+            if re.match(r"^(?:[a-z]+:|//)", ref, re.I):
+                continue
+            target = ref.lstrip("/") if ref.startswith("/") else base + ref.lstrip("./")
+            if target not in files and target not in owned:
+                issues.append({"path": name, "issue": "%s loads %s, which is not in the project. "
+                                                      "Load one of the project's own files." % (name, ref)})
     return issues

@@ -18,6 +18,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 import threading
+import copy
 import datetime
 import ipaddress
 import urllib.parse
@@ -84,6 +85,8 @@ except Exception as _e:                       # noqa: BLE001
     print("[intent] brain unavailable: %s" % _e)
     brain_intent = None
 from agents import verifier as agent_verifier  # noqa: E402  code answers, run before trusted
+from agents import orchestrator as agent_orc  # noqa: E402  the three-agent website builder
+from agents import team as agent_team  # noqa: E402  ...and its architect, backend, frontend
 import mailer  # noqa: E402  verification email - see mailer.py
 
 # The local channel: Ollama, on this machine by default. No cloud call
@@ -9546,7 +9549,7 @@ def _site_job_for(thread, asked: str, has_images: bool, strength: str = "quick")
     return None
 
 
-def _builder_llm(usage: dict, use_gemma: bool = False):
+def _builder_llm(usage: dict, use_gemma: bool = False, prefer: tuple | None = None):
     """The model call the builder makes, as a generator: yields progress
     while it waits, returns (text, finish_reason).
 
@@ -9585,9 +9588,14 @@ def _builder_llm(usage: dict, use_gemma: bool = False):
         gemini = google_api.site_model()
         if gemini:
             order = [("google", gemini)] + [o for o in order if o[1] != gemini]
+        # A website agent's own model (AGENT_<NAME>_MODEL) goes first; the
+        # rest stay behind it as fallbacks, exactly as for a chat build.
+        if prefer and prefer[1]:
+            order = [tuple(prefer)] + [o for o in order if o[1] != prefer[1]]
         order = [o for o in order if o[1] not in daily_out
                  and not (o[0] == "openrouter" and not openrouter_api.is_free(o[1])
                           and not openrouter_api.has_credit())
+                 and not (o[0] == "groq" and not groq_api.configured())
                  and not (o[0] == "google" and not google_api.ready(o[1]))] or order
         if not order:
             raise RuntimeError("No model is available to build with.")
@@ -9662,6 +9670,7 @@ def _builder_llm(usage: dict, use_gemma: bool = False):
                 continue
             text = (msg or {}).get("content") or ""
             usage["tokens"] = usage.get("tokens", 0) + len(text) // 4
+            usage["last_model"] = "%s:%s" % (provider, model)
             return text, (msg or {}).get("finish_reason")
     return llm
 
@@ -10315,6 +10324,322 @@ def _continue_stream(b, thread):
                     tool_displays=[display] if display else None))
                 thread["updated"] = now_iso()
             save_thread(thread)
+
+
+# =====================================================================
+# THE THREE-AGENT WEBSITE BUILDER: WORKSPACES
+#
+# agents/orchestrator.py runs a build - architect, then backend and
+# frontend side by side, then the integration review - and agents/team.py
+# is the three agents. Here: which model each agent uses, where a run's
+# events and project go (workspace_events, workspaces), what it costs,
+# and the routes the workspace page (/workspace/<id>) uses.
+#
+# A run is a background thread, not a request: closing the tab does not
+# stop it, and the page catches up by asking for the events after the
+# last one it saw. That is polling, on purpose - one gunicorn worker has
+# eight threads, and an open SSE stream per watching tab would hold one
+# of them for as long as the tab stayed open.
+# =====================================================================
+ACTIVE_WORKSPACES: set[str] = set()
+ACTIVE_WORKSPACES_LOCK = threading.Lock()
+WORKSPACE_MAX_RUNS = int(os.environ.get("WORKSPACE_MAX_RUNS") or 3)   # at once, whole server
+
+
+def _agent_model(agent: str) -> tuple[str, str] | None:
+    """The model an agent asks first, as (provider, model). Set with
+    AGENT_ARCHITECT_MODEL / AGENT_BACKEND_MODEL / AGENT_FRONTEND_MODEL as
+    "provider:model" (e.g. groq:openai/gpt-oss-120b, google:gemma-4-31b-it,
+    openrouter:deepseek/deepseek-v4-pro). Whatever is unset or unusable
+    falls back to the website builder's own order."""
+    raw = (os.environ.get("AGENT_%s_MODEL" % agent.upper()) or "").strip()
+    if ":" in raw:
+        provider, model = (s.strip() for s in raw.split(":", 1))
+        if provider in PROVIDER_TURNS and model:
+            return provider, model
+    if agent == "architect":
+        # gpt-oss-120b plans; Parallel search (websearch.py) feeds it.
+        return ("groq", _groq_model_for("code") or groq_api.PREFERRED[0]) \
+            if groq_api.configured() else None
+    if agent == "frontend":
+        site = google_api.site_model()      # measured best at pages people want to publish
+        return ("google", site) if site else None
+    if agent == "backend":
+        # Not the architect's model: Groq meters per model, and two
+        # agents on one model wait on each other's minute.
+        return ("google", google_api.model_id())
+    return None
+
+
+def _agent_llm_for(emit):
+    """llm_for(agent) for the orchestrator: a metered model call through
+    the website builder's model chain, with the agent's model first."""
+    def llm_for(agent):
+        def call(messages, max_tokens, effort, label):
+            usage: dict[str, Any] = {}
+            gen = _builder_llm(usage, prefer=_agent_model(agent))(
+                label, label, messages, max_tokens, effort, False)
+            told = 0.0
+            try:
+                ev = next(gen)
+                while True:
+                    if ev[0] == "wait" and time.monotonic() - told > 10:
+                        told = time.monotonic()
+                        emit({"type": "progress", "agent": agent,
+                              "text": "%s - waiting %ds for the model" % (label, ev[3])})
+                    ev = next(gen)
+            except StopIteration as stop:
+                text, finish = stop.value
+            tokens_in = sum(len(str(m.get("content") or "")) for m in messages) // 4
+            return text, finish, {"in": tokens_in, "out": int(usage.get("tokens") or 0),
+                                  "model": usage.get("last_model")}
+        return call
+    return llm_for
+
+
+def _workspace_charge(ws_id, owner, run_id, before: dict, after: dict) -> dict:
+    """What a run cost, per agent: the tokens each wrote this run,
+    priced like a reply in the code bay. Charged after the fact, down to
+    zero, never below (db.debit_to_floor), and logged per agent."""
+    per_agent, total = {}, 0
+    for agent, u in after.items():
+        b = before.get(agent) or {}
+        calls = int(u.get("calls", 0)) - int(b.get("calls", 0))
+        if calls <= 0:
+            continue
+        t_in = int(u.get("in", 0)) - int(b.get("in", 0))
+        t_out = int(u.get("out", 0)) - int(b.get("out", 0))
+        credits = usage_based_cost(t_out, "code")
+        per_agent[agent] = {"calls": calls, "in": t_in, "out": t_out, "credits": credits,
+                            "models": u.get("models") or []}
+        total += credits
+    charged, balance = db.debit_to_floor(owner, total) if total else (0, None)
+    if charged or total:
+        db.note_usage(owner, charged, tokens=sum(a["out"] for a in per_agent.values()))
+    if balance is not None and owner in USERS:
+        with CREDITS_LOCK:               # keep the signed-in cache in step with the table
+            USERS[owner]["credits"]["balance"] = balance
+    for agent, a in per_agent.items():
+        db.agent_usage_add(ws_id, run_id, agent, ",".join(a["models"]), a["calls"], a["in"],
+                           a["out"], a["credits"], now_iso())
+        app.logger.info("[workspace %s] %s: %d calls, %d in / %d out tokens, %d credits (%s)",
+                        ws_id, agent, a["calls"], a["in"], a["out"], a["credits"],
+                        ",".join(a["models"]) or "-")
+    return {"credits": charged, "asked": total, "per_agent": per_agent}
+
+
+def _workspace_run(ws_id: str, owner: str, kind: str, args: dict) -> None:
+    """One run, in its own thread: a whole build, or one file revised."""
+    run_id = uuid.uuid4().hex[:12]
+
+    def emit(event):
+        db.workspace_event_add(ws_id, dict(event, run=run_id), now_iso())
+
+    project, before = None, {}
+    try:
+        ws = db.workspace_get(ws_id)
+        project = agent_orc.Project(ws["request"], ws["project"])
+        before = copy.deepcopy(project.usage)
+        orch = agent_orc.Orchestrator(
+            project, agent_team.team(search=websearch.search), _agent_llm_for(emit), emit,
+            save=lambda d: db.workspace_save(ws_id, d, now_iso()))
+        if kind == "revise":
+            orch.revise(args["agent"], args["path"], args["instruction"])
+        else:
+            orch.run()
+    except Exception as e:                              # noqa: BLE001
+        app.logger.exception("[workspace %s] run failed", ws_id)
+        if project is not None:
+            project.state = "failed"
+            db.workspace_save(ws_id, project.to_dict(), now_iso())
+        emit({"type": "run", "state": "failed", "summary": "The run stopped: %s" % str(e)[:200]})
+    finally:
+        try:
+            if project is not None:
+                emit(dict(_workspace_charge(ws_id, owner, run_id, before, project.usage), type="charge"))
+        finally:
+            with ACTIVE_WORKSPACES_LOCK:
+                ACTIVE_WORKSPACES.discard(ws_id)
+
+
+def _workspace_start(ws_id: str, owner: str, kind: str, args: dict | None = None) -> str | None:
+    """Start a run in the background. -> None, or why it cannot start."""
+    with ACTIVE_WORKSPACES_LOCK:
+        if ws_id in ACTIVE_WORKSPACES:
+            return "This workspace is already running."
+        if len(ACTIVE_WORKSPACES) >= WORKSPACE_MAX_RUNS:
+            return "The builders are all busy right now - try again in a few minutes."
+        ACTIVE_WORKSPACES.add(ws_id)
+    threading.Thread(target=_workspace_run, args=(ws_id, owner, kind, args or {}),
+                     name="workspace-" + ws_id, daemon=True).start()
+    return None
+
+
+def _own_workspace(ws_id):
+    ws = db.workspace_get(ws_id)
+    if not ws or ws["owner_id"] != current_owner_id():
+        return None
+    # A run the server lost (a restart mid-build) is over, and says so.
+    if ws["state"] == "running":
+        with ACTIVE_WORKSPACES_LOCK:
+            running = ws_id in ACTIVE_WORKSPACES
+        if not running:
+            p = ws["project"]
+            p["state"] = ws["state"] = "interrupted"
+            for agent, status in (p.get("status") or {}).items():
+                if status == "working":
+                    p["status"][agent] = "error"
+            db.workspace_save(ws_id, p, now_iso())
+            db.workspace_event_add(ws_id, {"type": "run", "state": "interrupted",
+                                           "summary": "The server restarted during the run."}, now_iso())
+    return ws
+
+
+def _workspace_view(ws) -> dict:
+    p = ws["project"]
+    owners = agent_orc.Project(ws["request"], p).owners()
+    return {"id": ws["id"], "title": ws["title"], "request": ws["request"], "state": ws["state"],
+            "files": p.get("files") or {}, "authors": p.get("authors") or {}, "owners": owners,
+            "contract_version": p.get("contract_version") or 0, "status": p.get("status") or {},
+            "usage": p.get("usage") or {}, "issues": p.get("issues") or [],
+            "human_edits": p.get("human_edits") or {}, "log": (p.get("log") or [])[-50:],
+            "last_event": db.workspace_last_event(ws["id"]), "updated": ws["updated"]}
+
+
+def _workspace_credit_check():
+    account_credits, save_account = current_account()
+    apply_refill(account_credits)
+    save_account()
+    if account_credits["balance"] < CREDIT_COST_CHAT:
+        return jsonify({"error": "Out of credits. They'll refill automatically, or upgrade to "
+                                 "Pro in Settings for a bigger, faster pool.",
+                        "credits": credits_view(account_credits)}), 402
+    return None
+
+
+@app.route("/api/workspaces", methods=["GET", "POST"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def workspaces_route():
+    if request.method == "GET":
+        return jsonify({"workspaces": db.workspaces_for(current_owner_id())})
+    payload = request.get_json(force=True, silent=True) or {}
+    text = str(payload.get("request") or "").strip()[:4000]
+    if len(text) < 8:
+        return jsonify({"error": "Say what to build - a sentence or two is enough."}), 400
+    blocked = moderation.check_message(text)
+    if blocked is not None:
+        return jsonify({"error": blocked}), 400
+    refused = _workspace_credit_check()
+    if refused:
+        return refused
+    owner = current_owner_id()
+    ws_id = uuid.uuid4().hex[:16]
+    project = agent_orc.Project(text)
+    db.workspace_create(ws_id, owner, text[:60], text, project.to_dict(), now_iso())
+    why = _workspace_start(ws_id, owner, "build")
+    if why:
+        return jsonify({"error": why, "id": ws_id}), 503
+    return jsonify({"id": ws_id, "url": "/workspace/" + ws_id})
+
+
+@app.route("/api/workspaces/<ws_id>", methods=["GET"])
+def workspace_get_route(ws_id):
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(_workspace_view(ws))
+
+
+@app.route("/api/workspaces/<ws_id>/events", methods=["GET"])
+def workspace_events_route(ws_id):
+    """Everything after ?after=<event id>: the page polls this while a run
+    is going, and on reconnect replays what it missed."""
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    try:
+        after = max(0, int(request.args.get("after") or 0))
+    except ValueError:
+        after = 0
+    return jsonify({"events": db.workspace_events_after(ws_id, after),
+                    "state": db.workspace_get(ws_id)["state"]})
+
+
+@app.route("/api/workspaces/<ws_id>/files", methods=["PUT"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def workspace_edit_file(ws_id):
+    """A hand edit. Kept as written, marked as the person's, and announced
+    to the agent that owns the file the next time it works on it."""
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    if ws["state"] == "running":
+        return jsonify({"error": "Wait for the agents to finish before editing."}), 409
+    payload = request.get_json(force=True, silent=True) or {}
+    path, body = str(payload.get("path") or ""), payload.get("body")
+    p = ws["project"]
+    if path not in (p.get("files") or {}) or not isinstance(body, str):
+        return jsonify({"error": "No such file."}), 404
+    if path.startswith("contract/"):
+        return jsonify({"error": "The contract is the architect's - ask it to change instead."}), 403
+    if len(body) > agent_orc.MAX_FILE_CHARS:
+        return jsonify({"error": "That file is too big."}), 413
+    p["files"][path] = body
+    p.setdefault("authors", {})[path] = "you"
+    p.setdefault("human_edits", {})[path] = now_iso()
+    db.workspace_save(ws_id, p, now_iso())
+    db.workspace_event_add(ws_id, {"type": "file", "agent": "you", "path": path,
+                                   "size": len(body)}, now_iso())
+    return jsonify({"ok": True, "path": path, "saved": p["human_edits"][path]})
+
+
+@app.route("/api/workspaces/<ws_id>/revise", methods=["POST"])
+@limited("chat", LIMIT_CHAT, key=_limit_key_account)
+def workspace_revise(ws_id):
+    """Ask the agent that owns a file (or the one named) to revise it."""
+    ws = _own_workspace(ws_id)
+    if not ws:
+        return jsonify({"error": "Not found"}), 404
+    if ws["state"] == "running":
+        return jsonify({"error": "The agents are still working."}), 409
+    payload = request.get_json(force=True, silent=True) or {}
+    path = str(payload.get("path") or "")
+    instruction = str(payload.get("instruction") or "").strip()[:2000]
+    owners = agent_orc.Project(ws["request"], ws["project"]).owners()
+    agent = payload.get("agent") or owners.get(path)
+    if path not in (ws["project"].get("files") or {}) or agent not in agent_orc.BUILDERS:
+        return jsonify({"error": "Pick a file the backend or frontend agent owns."}), 400
+    if owners.get(path) != agent:
+        return jsonify({"error": "%s belongs to the %s agent." % (path, owners.get(path))}), 400
+    if len(instruction) < 3:
+        return jsonify({"error": "Say what to change."}), 400
+    blocked = moderation.check_message(instruction)
+    if blocked is not None:
+        return jsonify({"error": blocked}), 400
+    refused = _workspace_credit_check()
+    if refused:
+        return refused
+    why = _workspace_start(ws_id, ws["owner_id"], "revise",
+                           {"agent": agent, "path": path, "instruction": instruction})
+    if why:
+        return jsonify({"error": why}), 409
+    return jsonify({"ok": True})
+
+
+@app.route("/api/workspaces/<ws_id>/zip", methods=["GET"])
+def workspace_zip(ws_id):
+    ws = _own_workspace(ws_id)
+    if not ws:
+        abort(404)
+    buf = io.BytesIO()
+    folder = re.sub(r"[^a-z0-9]+", "-", (ws["title"] or "site").lower()).strip("-")[:40] or "site"
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, body in (ws["project"].get("files") or {}).items():
+            z.writestr(folder + "/" + name, body)
+        z.writestr(folder + "/README.md", agent_team.README.format(title=ws["title"] or "Your site"))
+    buf.seek(0)
+    return send_file(buf, mimetype="application/zip", as_attachment=True,
+                     download_name=folder + ".zip")
 
 
 @app.route("/api/sites", methods=["GET"])

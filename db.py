@@ -650,6 +650,44 @@ CREATE TABLE IF NOT EXISTS site_domains (
     created    TEXT NOT NULL
 );
 
+-- THE THREE-AGENT WEBSITE BUILDER (agents/orchestrator.py). A workspace
+-- is one project: project_json is the orchestrator's Project (files, who
+-- wrote each, the contract, the message log, usage). Its runs append to
+-- workspace_events, which the page reads with ?after=<id>, so a closed
+-- tab or a dropped connection replays exactly what it missed.
+-- agent_usage is one row per agent per run: what it cost.
+CREATE TABLE IF NOT EXISTS workspaces (
+    id           TEXT PRIMARY KEY,
+    owner_id     TEXT NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    request      TEXT NOT NULL DEFAULT '',
+    project_json TEXT NOT NULL DEFAULT '{}',
+    state        TEXT NOT NULL DEFAULT 'new',
+    created      TEXT NOT NULL,
+    updated      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_id, updated);
+CREATE TABLE IF NOT EXISTS workspace_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    data_json    TEXT NOT NULL,
+    created      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_events ON workspace_events(workspace_id, id);
+CREATE TABLE IF NOT EXISTS agent_usage (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    agent        TEXT NOT NULL,
+    models       TEXT NOT NULL DEFAULT '',
+    calls        INTEGER NOT NULL DEFAULT 0,
+    tokens_in    INTEGER NOT NULL DEFAULT 0,
+    tokens_out   INTEGER NOT NULL DEFAULT 0,
+    credits      INTEGER NOT NULL DEFAULT 0,
+    created      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_usage ON agent_usage(workspace_id, created);
+
 -- A website build as it happens (app.py's _BuildRecorder). Written
 -- while the build runs, so a build that stops part-way - the tab
 -- closed, the model ran out of room, a provider gave up - still has
@@ -2809,6 +2847,82 @@ def site_get(site_id):
         "SELECT * FROM sites WHERE id = ?", (site_id,)).fetchone())
 
 
+# ---------------------------------------------------------------- workspaces
+def _workspace_row(row):
+    if row is None:
+        return None
+    d = dict(row)
+    d["project"] = json.loads(d.pop("project_json") or "{}")
+    return d
+
+
+def workspace_create(ws_id, owner_id, title, request_text, project, now):
+    conn = _connect()
+    with _lock:
+        conn.execute("INSERT INTO workspaces (id, owner_id, title, request, project_json, state, "
+                     "created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (ws_id, owner_id, title, request_text, json.dumps(project),
+                      project.get("state", "new"), now, now))
+        conn.commit()
+
+
+def workspace_save(ws_id, project, now):
+    conn = _connect()
+    with _lock:
+        conn.execute("UPDATE workspaces SET project_json = ?, state = ?, updated = ? WHERE id = ?",
+                     (json.dumps(project), project.get("state", "new"), now, ws_id))
+        conn.commit()
+
+
+def workspace_get(ws_id):
+    return _workspace_row(_connect().execute(
+        "SELECT * FROM workspaces WHERE id = ?", (ws_id,)).fetchone())
+
+
+def workspaces_for(owner_id, limit=50):
+    rows = _connect().execute(
+        "SELECT id, owner_id, title, request, state, created, updated FROM workspaces "
+        "WHERE owner_id = ? ORDER BY updated DESC LIMIT ?", (owner_id, int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def workspace_event_add(ws_id, event, now):
+    conn = _connect()
+    with _lock:
+        cur = conn.execute("INSERT INTO workspace_events (workspace_id, data_json, created) "
+                           "VALUES (?, ?, ?)", (ws_id, json.dumps(event), now))
+        conn.commit()
+        return cur.lastrowid
+
+
+def workspace_events_after(ws_id, after_id, limit=500):
+    rows = _connect().execute(
+        "SELECT id, data_json FROM workspace_events WHERE workspace_id = ? AND id > ? "
+        "ORDER BY id LIMIT ?", (ws_id, int(after_id), int(limit))).fetchall()
+    return [dict(json.loads(r["data_json"]), id=r["id"]) for r in rows]
+
+
+def workspace_last_event(ws_id):
+    row = _connect().execute("SELECT MAX(id) FROM workspace_events WHERE workspace_id = ?",
+                             (ws_id,)).fetchone()
+    return int(row[0] or 0)
+
+
+def agent_usage_add(ws_id, run_id, agent, models, calls, tokens_in, tokens_out, credits, now):
+    conn = _connect()
+    with _lock:
+        conn.execute("INSERT INTO agent_usage (workspace_id, run_id, agent, models, calls, tokens_in, "
+                     "tokens_out, credits, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (ws_id, run_id, agent, models, calls, tokens_in, tokens_out, credits, now))
+        conn.commit()
+
+
+def agent_usage_for(ws_id):
+    rows = _connect().execute(
+        "SELECT * FROM agent_usage WHERE workspace_id = ? ORDER BY id", (ws_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
 # ---------------------------------------------------------------- site domains
 def _domain_row(row):
     if row is None:
@@ -3055,6 +3169,8 @@ def reassign_sites(from_owner, to_owner):
         conn.execute("UPDATE site_builds SET user_id = ? WHERE user_id = ?",
                      (to_owner, from_owner))
         conn.execute("UPDATE site_domains SET owner_id = ? WHERE owner_id = ?",
+                     (to_owner, from_owner))
+        conn.execute("UPDATE workspaces SET owner_id = ? WHERE owner_id = ?",
                      (to_owner, from_owner))
         conn.commit()
         return cur.rowcount
