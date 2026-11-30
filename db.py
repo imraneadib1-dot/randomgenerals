@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS users (
     paddle_customer_id     TEXT,
     paddle_subscription_id TEXT,
     kelviq_subscription_id TEXT,
+    creem_customer_id      TEXT,
+    creem_subscription_id  TEXT,
     -- occurred_at of the last subscription event APPLIED. Paddle does
     -- not guarantee delivery order and redelivers on failure; an event
     -- older than this one is acknowledged and ignored, which is what
@@ -816,6 +818,8 @@ def _migrate_columns(conn):
         ("api_key_hash", "TEXT"),
         ("api_key_created", "TEXT"),
         ("kelviq_subscription_id", "TEXT"),
+        ("creem_customer_id", "TEXT"),
+        ("creem_subscription_id", "TEXT"),
     ):
         if col not in user_cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
@@ -1187,6 +1191,7 @@ def load_users():
         "       u.email_verified, u.paddle_customer_id, "
         "       u.paddle_subscription_id, u.subscription_updated_at, "
         "       u.api_key_hash, u.api_key_created, u.kelviq_subscription_id, "
+        "       u.creem_customer_id, u.creem_subscription_id, "
         "       c.balance, c.starting, c.plan AS credit_plan, c.last_refill "
         "FROM users u LEFT JOIN credits c ON c.owner_id = u.id"
     ).fetchall()
@@ -1212,6 +1217,8 @@ def load_users():
             "api_key_hash": r["api_key_hash"],
             "api_key_created": r["api_key_created"],
             "kelviq_subscription_id": r["kelviq_subscription_id"],
+            "creem_customer_id": r["creem_customer_id"],
+            "creem_subscription_id": r["creem_subscription_id"],
             "credits": {
                 "balance": r["balance"],
                 "starting": r["starting"],
@@ -1273,9 +1280,9 @@ def save_users(users):
                 "cancel_at_period_end, name, birth_year, email_verified, "
                 "paddle_customer_id, paddle_subscription_id, "
                 "subscription_updated_at, api_key_hash, api_key_created, "
-                "kelviq_subscription_id) "
+                "kelviq_subscription_id, creem_customer_id, creem_subscription_id) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?)",
+                "?, ?, ?, ?, ?)",
                 (uid, u["email"], u.get("password_hash", ""),
                  u.get("google_id"), u["plan"], u["created"],
                  u.get("stripe_customer_id"), u.get("stripe_subscription_id"),
@@ -1286,7 +1293,8 @@ def save_users(users):
                  u.get("paddle_customer_id"), u.get("paddle_subscription_id"),
                  u.get("subscription_updated_at"),
                  u.get("api_key_hash"), u.get("api_key_created"),
-                 u.get("kelviq_subscription_id")),
+                 u.get("kelviq_subscription_id"),
+                 u.get("creem_customer_id"), u.get("creem_subscription_id")),
             )
         conn.commit()
 
@@ -1316,8 +1324,8 @@ def save_user(u):
             "cancel_at_period_end, name, birth_year, email_verified, "
             "paddle_customer_id, paddle_subscription_id, "
             "subscription_updated_at, api_key_hash, api_key_created, "
-            "kelviq_subscription_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "kelviq_subscription_id, creem_customer_id, creem_subscription_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "  email=excluded.email, password_hash=excluded.password_hash, "
             "  google_id=excluded.google_id, plan=excluded.plan, "
@@ -1334,7 +1342,9 @@ def save_user(u):
             "  subscription_updated_at=excluded.subscription_updated_at, "
             "  api_key_hash=excluded.api_key_hash, "
             "  api_key_created=excluded.api_key_created, "
-            "  kelviq_subscription_id=excluded.kelviq_subscription_id",
+            "  kelviq_subscription_id=excluded.kelviq_subscription_id, "
+            "  creem_customer_id=excluded.creem_customer_id, "
+            "  creem_subscription_id=excluded.creem_subscription_id",
             (u["id"], u["email"], u.get("password_hash", ""),
              u.get("google_id"), u["plan"], u["created"],
              u.get("stripe_customer_id"), u.get("stripe_subscription_id"),
@@ -1345,7 +1355,8 @@ def save_user(u):
              u.get("paddle_customer_id"), u.get("paddle_subscription_id"),
              u.get("subscription_updated_at"),
              u.get("api_key_hash"), u.get("api_key_created"),
-             u.get("kelviq_subscription_id")),
+             u.get("kelviq_subscription_id"),
+                 u.get("creem_customer_id"), u.get("creem_subscription_id")),
         )
         conn.commit()
 

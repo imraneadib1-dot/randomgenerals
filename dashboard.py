@@ -70,8 +70,22 @@ def _money(minor, currency="USD"):
 
 
 def _billing_health():
-    """Can this site take money right now? Kelviq is the processor now;
-    Paddle is checked only where Kelviq is not set up."""
+    """Can this site take money right now? Creem is the processor now;
+    Kelviq, then Paddle, are checked only where Creem is not set up."""
+    try:
+        import creem_billing
+        if creem_billing.configured():
+            problem = creem_billing.config_problem()
+            env = creem_billing.environment()
+            if problem:
+                return {"ok": False, "provider": "Creem", "environment": env, "detail": problem}
+            if env != "production":
+                return {"ok": False, "provider": "Creem", "environment": env,
+                        "detail": "Running against Creem test mode: no real money can arrive."}
+            return {"ok": True, "provider": "Creem", "environment": env,
+                    "detail": "Creem is set up for real payments."}
+    except ImportError:
+        pass
     try:
         import kelviq_billing
         if kelviq_billing.configured():

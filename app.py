@@ -90,7 +90,8 @@ import imagesearch  # noqa: E402  real photos for generated sites
 import sitebuilder  # noqa: E402  plans and writes whole website projects
 import cfsaas  # noqa: E402  people's own domains on their published sites
 import paddle_billing  # noqa: E402  subscriptions where Stripe can't reach
-import kelviq_billing  # noqa: E402  the payment provider, used first when set
+import creem_billing  # noqa: E402  the payment provider, used first when set
+import kelviq_billing  # noqa: E402  the previous provider, a fallback
 import anthropic_api  # noqa: E402  pip 2, the Pro model
 import browser  # noqa: E402  the workspace browser (pages read on the server)
 import livebrowser  # noqa: E402  the live workspace browser (real Chromium)
@@ -3167,7 +3168,22 @@ def subscribe():
     user = USERS[uid]
 
     if plan == "pro":
-        # KELVIQ FIRST. It is the payment provider this site uses: a
+        # CREEM FIRST. It is the payment provider this site uses now, a
+        # merchant of record. The account id travels as request_id and
+        # metadata.user_id, which is how the webhook finds the account.
+        if creem_billing.configured():
+            base = request.host_url.rstrip("/")
+            url, err = creem_billing.create_checkout(
+                user_id=uid, email=user["email"],
+                # checkout=creem means "a checkout was in progress": the
+                # page polls for the upgrade rather than announcing it.
+                success_url=base + "/app?checkout=creem")
+            if err:
+                return jsonify({"error": "Could not start checkout. Try again "
+                                         "in a moment.", "detail": err}), 400
+            return jsonify({"checkout_url": url})
+
+        # Kelviq, the previous provider: a
         # merchant of record, like Paddle, so VAT and sales tax are its
         # problem. The account's own id is Kelviq's customer id, which
         # is how the webhook finds the account again.
@@ -3265,6 +3281,9 @@ def subscribe():
                 "setup_url": "https://dashboard.stripe.com/apikeys",
             }), 503
 
+    if plan == "free" and _creem_subscription_live(user):
+        return _cancel_creem(user)
+
     if plan == "free" and _kelviq_subscription_live(user):
         return _cancel_kelviq(user)
 
@@ -3300,6 +3319,37 @@ def _kelviq_payment_is_sample(payment, now=None):
         when = when.replace(tzinfo=datetime.timezone.utc)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     return abs((now - when).total_seconds()) > 7 * 86400
+
+
+def _creem_subscription_live(user: dict) -> bool:
+    """A Creem subscription that is billing, or scheduled to stop."""
+    return bool(creem_billing.configured()
+                and user.get("creem_subscription_id")
+                and (user.get("subscription_status") or "")
+                in creem_billing.ACTIVE_STATUSES)
+
+
+def _creem_state_response(user: dict, state: dict):
+    state["occurred_at"] = now_iso()
+    if not state.get("current_period_end"):
+        state["current_period_end"] = user.get("current_period_end")
+    _apply_subscription_state(user, state, force=True, provider="creem")
+    return jsonify({"user": public_user(user),
+                    "credits": credits_view(user["credits"]),
+                    "cancel_at_period_end": bool(user.get("cancel_at_period_end")),
+                    "current_period_end": user.get("current_period_end"),
+                    "status": user.get("subscription_status")})
+
+
+def _cancel_creem(user: dict, immediately: bool = False):
+    """Cancel at Creem (at the end of the paid period) and apply it."""
+    state, err = creem_billing.cancel_subscription(
+        user["creem_subscription_id"], immediately=immediately)
+    if err:
+        return jsonify({"error": "Creem could not cancel the subscription "
+                                 "just now. Try again in a moment.",
+                        "detail": err}), 502
+    return _creem_state_response(user, state)
 
 
 def _kelviq_subscription_live(user: dict) -> bool:
@@ -3355,6 +3405,8 @@ def billing_cancel():
     user = USERS.get(uid) if uid else None
     if not user:
         return jsonify({"error": "Sign in first."}), 401
+    if _creem_subscription_live(user):
+        return _cancel_creem(user)
     if _kelviq_subscription_live(user):
         return _cancel_kelviq(user)
     if _paddle_subscription_live(user):
@@ -3376,6 +3428,13 @@ def billing_resume():
     user = USERS.get(uid) if uid else None
     if not user:
         return jsonify({"error": "Sign in first."}), 401
+    if _creem_subscription_live(user) and user.get("cancel_at_period_end"):
+        state, err = creem_billing.resume_subscription(user["creem_subscription_id"])
+        if err:
+            return jsonify({"error": "Creem could not resume the subscription "
+                                     "just now. Try again in a moment.",
+                            "detail": err}), 502
+        return _creem_state_response(user, state)
     if _kelviq_subscription_live(user) and user.get("cancel_at_period_end"):
         # Kelviq's API has no "undo cancel"; its customer portal does.
         return jsonify({"error": "To keep your subscription, open Manage "
@@ -3407,6 +3466,14 @@ def billing_portal():
     uid = session.get("user_id")
     if not uid or uid not in USERS:
         return jsonify({"error": "Sign in first."}), 401
+
+    # Creem's portal for a Creem customer.
+    if creem_billing.configured() and USERS[uid].get("creem_customer_id"):
+        url, err = creem_billing.portal_session(USERS[uid]["creem_customer_id"])
+        if err:
+            return jsonify({"error": "Could not open the billing portal.",
+                            "detail": err}), 502
+        return jsonify({"portal_url": url})
 
     # Kelviq's portal for a Kelviq customer - whose customer id is the
     # account's own id.
@@ -3461,10 +3528,12 @@ def billing_subscription():
         "current_period_end": user.get("current_period_end"),
         "cancel_at_period_end": bool(user.get("cancel_at_period_end")),
         "billing_live": (billing_live() or paddle_billing.configured()
-                         or kelviq_billing.configured()),
+                         or kelviq_billing.configured()
+                         or creem_billing.configured()),
         # Which processor holds the card, so the panel can name it rather
         # than saying "your payment provider".
-        "processor": ("Kelviq" if kelviq_billing.configured()
+        "processor": ("Creem" if creem_billing.configured()
+                      else "Kelviq" if kelviq_billing.configured()
                       else "Paddle" if paddle_billing.configured() else "Stripe"),
         # Paddle was missing here. This checked only for a Stripe customer
         # id, so on a Paddle deployment - which this one is - a paying
@@ -3472,7 +3541,8 @@ def billing_subscription():
         # subscription.
         "has_billing_account": bool(user.get("stripe_customer_id")
                                     or user.get("paddle_customer_id")
-                                    or user.get("kelviq_subscription_id")),
+                                    or user.get("kelviq_subscription_id")
+                                    or user.get("creem_customer_id")),
         # The account itself. The panel is where someone goes to check
         # what they are being charged for, and "which account is this?"
         # is part of that question.
@@ -3552,6 +3622,73 @@ def billing_webhook():
             save_users()
 
     return jsonify({"received": True})
+
+
+def _creem_find_user(state: dict):
+    """The account a Creem event belongs to: metadata.user_id first,
+    then a subscription or customer id this app already remembers."""
+    user = USERS.get(str(state.get("user_id") or ""))
+    if not user and state.get("subscription_id"):
+        user = next((u for u in USERS.values()
+                     if u.get("creem_subscription_id") == state["subscription_id"]),
+                    None)
+    if not user and state.get("customer_id"):
+        user = next((u for u in USERS.values()
+                     if u.get("creem_customer_id") == state["customer_id"]), None)
+    return user
+
+
+@app.route("/api/billing/creem/webhook", methods=["POST"])
+def creem_webhook():
+    """Creem calls this when a checkout completes, a subscription changes
+    or a renewal is paid.
+
+    Public and unauthenticated, so the signature is the only thing that
+    separates Creem from anyone POSTing themselves a Pro plan. It fails
+    closed: no secret configured, nothing is trusted.
+    """
+    ok, reason = creem_billing.verify_webhook(
+        request.get_data(), request.headers.get("creem-signature", ""))
+    if not ok:
+        # 400, not 5xx: a delivery that fails verification will fail the
+        # same way every retry.
+        return jsonify({"error": f"Rejected: {reason}"}), 400
+
+    payload = request.get_json(force=True, silent=True) or {}
+    event_id = str(payload.get("id") or "")
+    if event_id and db.webhook_seen("creem", event_id, str(payload.get("eventType") or "")):
+        return jsonify({"received": True, "duplicate": True})
+
+    payment = creem_billing.parse_payment(payload)
+    if payment:
+        payer = _creem_find_user(payment)
+        if payment["txn_id"]:
+            db.record_payment(
+                payment["txn_id"], (payer or {}).get("id") or payment["user_id"],
+                payment["email"] or (payer or {}).get("email", ""),
+                payment["currency"], payment["gross"], payment["fee"],
+                payment["earnings"], payment["created"])
+        # A paid renewal is an active subscription, whatever order the
+        # other events arrive in.
+        if payer and payment["subscription_id"]:
+            _apply_subscription_state(payer, {
+                "subscription_id": payment["subscription_id"],
+                "customer_id": payment["customer_id"],
+                "status": "active", "active": True,
+                "cancel_at_period_end": bool(payer.get("cancel_at_period_end")),
+                "current_period_end": payment.get("current_period_end"),
+                "occurred_at": payment["occurred_at"],
+            }, provider="creem")
+        return jsonify({"received": True, "handled": True, "recorded": "payment"})
+
+    event = creem_billing.parse_event(payload)
+    if not event:
+        return jsonify({"received": True, "handled": False})
+    user = _creem_find_user(event)
+    if not user:
+        return jsonify({"received": True, "handled": False, "reason": "unknown user"})
+    applied = _apply_subscription_state(user, event, provider="creem")
+    return jsonify({"received": True, "handled": True, "applied": applied})
 
 
 @app.route("/api/billing/kelviq/webhook", methods=["POST"])
@@ -3741,7 +3878,12 @@ def _apply_subscription_state(user: dict, state: dict,
     elif user["plan"] != "free":
         _apply_plan(user, "free")
 
-    if provider == "kelviq":
+    if provider == "creem":
+        if state.get("subscription_id"):
+            user["creem_subscription_id"] = state["subscription_id"]
+        if state.get("customer_id"):
+            user["creem_customer_id"] = state["customer_id"]
+    elif provider == "kelviq":
         # Kelviq's customer id is the account's own id, so only the
         # subscription needs remembering.
         if state.get("subscription_id"):
@@ -4155,8 +4297,10 @@ def get_plans():
     return jsonify({
         "plans": PLANS,
         "billing_live": (billing_live() or paddle_billing.configured()
-                         or kelviq_billing.configured()),
-        "processor": ("kelviq" if kelviq_billing.configured()
+                         or kelviq_billing.configured()
+                         or creem_billing.configured()),
+        "processor": ("creem" if creem_billing.configured()
+                      else "kelviq" if kelviq_billing.configured()
                       else "paddle" if paddle_billing.configured() else "stripe"),
         # Safe to publish: Paddle client tokens are designed to ship
         # in the page. They can start a checkout and nothing else -
