@@ -1135,9 +1135,9 @@ PLANS = {
         # "the video bay" since that bay became a diagram bay, and a
         # plan description is the last place anyone thinks to update.
         "blurb": "2,000 credits, refilling every 2 hours. Chat and "
-                 "coding models, up to 10 images read a day, image "
-                 "generation, diagrams, the sandboxed code runner, "
-                 "and web search.",
+                 "coding models, up to 10 images read a day, "
+                 "diagrams, the sandboxed code runner, and web search. "
+                 "Image, video and 3D generation come with Pro.",
     },
     "pro": {
         "label": "Pro",
@@ -1255,7 +1255,24 @@ def plan_perks():
         pro_list.append(("<strong>%d 3D models a day</strong>, Blender-ready GLB"
                          % pro["models_3d_per_day"], True))
 
+    # With Creem, generation is Pro-only and paid from monthly credits
+    # (_creem_generation_charge), so the cards say exactly that.
+    if creem_billing.configured():
+        free_list = [(t.replace("Image generation, diagrams", "Diagrams"), on)
+                     for t, on in free_list
+                     if "video clips" not in t and "3D models" not in t]
+        pro_list.insert(0, ("<strong>{:,} generation credits a month</strong> "
+                            "for images ({}), video ({}) and 3D models ({})"
+                            .format(_env_int("CREEM_CREDITS_PER_MONTH", 300),
+                                    _credits_each(GENERATION_CREDITS["image"]),
+                                    _credits_each(GENERATION_CREDITS["video"]),
+                                    _credits_each(GENERATION_CREDITS["3d"])), True))
+
     return {"free": free_list, "pro": pro_list}
+
+
+def _credits_each(n):
+    return "%d credit%s each" % (n, "" if n == 1 else "s")
 
 DATA_LOCK = threading.Lock()
 # An RLock: the guest save callback from current_account() takes this
@@ -1871,7 +1888,7 @@ def build_id() -> str:
 # the one running is worse than none: it is a promise nobody kept.
 # ----------------------------------------------------------------------
 SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "support@randomgenerals.com")
-LEGAL_UPDATED = "30 August 2026"
+LEGAL_UPDATED = "2 December 2026"
 
 
 def _legal(slug, title, sections):
@@ -2147,10 +2164,14 @@ def terms_page():
             "negligence, or for fraud.",
         ]},
         {"heading": "Payments", "body": [
-            "Subscriptions are sold and processed by Paddle, which acts "
+            "Subscriptions are sold and processed by Creem, which acts "
             "as the merchant of record. Your payment contract for the "
-            "transaction is with Paddle, and their terms apply to it "
-            "alongside these. Paddle handles tax and invoicing.",
+            "transaction is with Creem, and their terms apply to it "
+            "alongside these. Creem handles tax and invoicing.",
+            "Image and video generation is paid for with generation "
+            "credits that come with Pro. They are added at each renewal, "
+            "unused ones expire at the next renewal, and a generation "
+            "that fails is not charged.",
         ]},
         {"heading": "Ending it", "body": [
             "You can stop using the service or cancel a subscription at "
@@ -2189,8 +2210,14 @@ def privacy_page():
              "memories, custom instructions, uploaded files and generated "
              "images, stored so they are there when you come back.",
              "<strong>Billing</strong> - a subscription status and "
-             "identifier from Paddle. Card details never reach our "
-             "servers; Paddle handles them.",
+             "identifier from Creem, our payment provider, and the balance "
+             "of your generation credits. Card details never reach our "
+             "servers; Creem handles them.",
+             "<strong>Generation prompts</strong> - before an image, "
+             "video or 3D model is generated, the text of the request is "
+             "sent to Creem's content moderation service, which checks it "
+             "against the rules on our Acceptable Use Policy. Creem "
+             "processes it only to make that check.",
              "<strong>Technical</strong> - ordinary server logs, and a "
              "signed session cookie that keeps you logged in.",
              "<strong>Visit counts</strong> - we count page views so we "
@@ -2397,6 +2424,31 @@ def acceptable_use_page():
             "The service is filtered to refuse this material. Attempting "
             "to defeat that filter is itself a breach of these rules.",
         ]},
+        {"heading": "Image, video and 3D generation", "body": [
+            "These rules apply to everything you generate here - "
+            "pictures, video clips and 3D models - whether you start "
+            "from a written description, a template, or a picture you "
+            "upload. You may not generate:",
+            ["sexual, nude or pornographic imagery of anyone, or any "
+             "NSFW material",
+             "any sexualised depiction of a minor, or of anyone made to "
+             "look like one",
+             "intimate, humiliating or deceptive imagery of a real, "
+             "identifiable person, or deepfakes",
+             "graphic violence, gore, or imagery that glorifies or "
+             "incites violence, terrorism or self-harm",
+             "hateful imagery targeting people for their race, "
+             "ethnicity, religion, gender, sexuality or disability",
+             "imagery that harasses, bullies or threatens anyone",
+             "anything illegal where you or the person depicted live, "
+             "including copyright- or trademark-infringing material and "
+             "forged documents, IDs or money"],
+            "Every generation request is checked by an automated "
+            "moderation service before anything is made. A refused "
+            "request is not generated and not charged. Uploaded "
+            "pictures are subject to the same rules as written "
+            "descriptions.",
+        ]},
         {"heading": "Real people and likenesses", "body": [
             "You may not use this service to swap faces, produce "
             "deepfakes, or manipulate the face or body of a real person. "
@@ -2441,7 +2493,7 @@ def refunds_page():
     return _legal("refunds", "Refund & Cancellation Policy", [
         {"heading": "Cancelling", "body": [
             "Cancel any time from Settings in the app, or through the "
-            "link in any Paddle receipt. Cancellation stops the next "
+            "link in any Creem receipt. Cancellation stops the next "
             "renewal.",
             "Pro stays active until the end of the period you have "
             "already paid for. You are not cut off the moment you cancel.",
@@ -2464,7 +2516,7 @@ def refunds_page():
         {"heading": "How to ask", "body": [
             "Email <a href=\"mailto:%s\">%s</a> from the address on the "
             "account, with the date of the charge. Refunds are issued by "
-            "Paddle to the original payment method and usually appear "
+            "Creem to the original payment method and usually appear "
             "within 5-10 working days." % (SUPPORT_EMAIL, SUPPORT_EMAIL),
         ]},
         {"heading": "The free tier", "body": [
@@ -2496,8 +2548,8 @@ def contact_page():
             "reports a genuine issue in good faith.",
         ]},
         {"heading": "Payments", "body": [
-            "Subscriptions are handled by Paddle as merchant of record. "
-            "Charges appear on statements under Paddle's name rather than "
+            "Subscriptions are handled by Creem as merchant of record. "
+            "Charges appear on statements under Creem's name rather than "
             "ours, which is normal and not a fraudulent charge.",
         ]},
     ])
@@ -2584,7 +2636,7 @@ def sitemap_xml():
 @app.route("/app")
 def index():
     return render_template("index.html", plan_perks=plan_perks(),
-                           plans=PLANS,
+                           plans=PLANS, support_email=SUPPORT_EMAIL,
                            accept_types=attachments.accept_attribute())
 
 
@@ -7331,6 +7383,105 @@ def _image_model_name(backend):
     return "sana"
 
 
+# ----------------------------------------------------------------------
+# Paid generation through Creem.
+#
+# When Creem is the payment provider, images, video and 3D models are
+# paid for from the buyer's Creem "generation" credit wallet, and every
+# request is screened by Creem's moderation first - both are conditions
+# of Creem's account review for AI image/video products. Pro grants the
+# credits each renewal. Free accounts and guests cannot generate.
+# ----------------------------------------------------------------------
+def _env_int(name, default):
+    try:
+        return max(1, int(os.environ.get(name) or default))
+    except ValueError:
+        return default
+
+
+GENERATION_CREDITS = {
+    "image": _env_int("CREEM_CREDITS_IMAGE", 1),
+    "video": _env_int("CREEM_CREDITS_VIDEO", 10),
+    "3d": _env_int("CREEM_CREDITS_3D", 3),
+}
+_KIND_NOUN = {"image": "images", "video": "video", "3d": "3D models"}
+
+
+def creem_generation_on() -> bool:
+    return creem_billing.configured()
+
+
+def _creem_generation_charge(kind, prompt):
+    """Screen and pay for one generation, before it starts.
+    -> (transaction_id, None) or (None, (body, status)).
+
+    Order: account -> wallet -> moderation -> debit. A free account is
+    told about Pro before its prompt is sent anywhere; a prompt that is
+    refused is never charged; the debit names the moderation result."""
+    noun = _KIND_NOUN[kind]
+    uid = session.get("user_id")
+    user = USERS.get(uid) if uid else None
+    if not user:
+        return None, ({"error": "Make an account and get Pro to generate %s." % noun,
+                       "needs_account": True, "upgrade_required": True}, 401)
+    wallet, err = creem_billing.generation_wallet(user.get("creem_customer_id"))
+    if err:
+        return None, ({"error": "Could not check your generation credits just "
+                                "now. Try again in a moment.", "detail": err}, 503)
+    if not wallet:
+        return None, ({"error": "Generating %s is part of Pro. Upgrade in "
+                                "Settings > Plan & billing to get monthly "
+                                "generation credits." % noun,
+                       "upgrade_required": True}, 402)
+    mod_id, refused = creem_billing.moderate(prompt, external_id=uid)
+    if refused:
+        reason, why = refused
+        if why == "error":
+            # Fail closed: no check, no generation.
+            return None, ({"error": "The content check is unavailable right "
+                                    "now, so nothing was generated. Try again "
+                                    "in a moment.", "detail": reason}, 503)
+        return None, ({"error": "This request breaks the Acceptable Use Policy "
+                                "(/acceptable-use), so it was not generated. "
+                                "Nothing was charged.", "moderation": "blocked"}, 400)
+    cost = GENERATION_CREDITS[kind]
+    reference = "%s-%s" % (kind, uuid.uuid4().hex)
+    txn, err, code = creem_billing.debit(wallet, cost, reference, mod_id)
+    if err:
+        if code == "insufficient_balance" or "insufficient" in err.lower():
+            return None, ({"error": "You're out of generation credits. They "
+                                    "top up when Pro renews.",
+                           "out_of_credits": True}, 402)
+        return None, ({"error": "Could not charge your generation credits "
+                                "just now. Try again in a moment.",
+                       "detail": err}, 502)
+    return txn, None
+
+
+def _creem_refund(txn):
+    """A generation that was paid for and then did not happen."""
+    if txn:
+        err = creem_billing.reverse(txn)
+        if err:
+            app.logger.error("creem: could not reverse %s: %s", txn, err)
+
+
+@app.route("/api/generation/credits", methods=["GET"])
+def generation_credits():
+    """The account's Creem generation balance, for the studio panels."""
+    uid = session.get("user_id")
+    user = USERS.get(uid) if uid else None
+    view = {"enabled": creem_generation_on(), "costs": GENERATION_CREDITS,
+            "balance": None, "has_wallet": False}
+    if not (view["enabled"] and user):
+        return jsonify(view)
+    wallet, err = creem_billing.generation_wallet(user.get("creem_customer_id"))
+    if wallet:
+        view["has_wallet"] = True
+        view["balance"], _ = creem_billing.wallet_balance(wallet)
+    return jsonify(view)
+
+
 @app.route("/api/generate-image", methods=["POST"])
 @limited("image", LIMIT_IMAGE, key=_limit_key_account)
 def generate_image_route():
@@ -7379,13 +7530,22 @@ def generate_image_route():
     if blocked is not None:
         return jsonify({"error": blocked}), 400
 
-    ok, account_credits = charge_up_front(cost)
-    if not ok:
-        return jsonify({
-            "error": "Out of credits for image generation. They'll refill "
-                     "automatically, or upgrade to Pro in Settings.",
-            "credits": credits_view(account_credits),
-        }), 402
+    creem_txn = None
+    if creem_generation_on():
+        # Paid from the Creem generation wallet instead of site credits.
+        creem_txn, refusal = _creem_generation_charge("image", prompt)
+        if refusal:
+            body, status = refusal
+            return jsonify(body), status
+        cost = 0
+    else:
+        ok, account_credits = charge_up_front(cost)
+        if not ok:
+            return jsonify({
+                "error": "Out of credits for image generation. They'll refill "
+                         "automatically, or upgrade to Pro in Settings.",
+                "credits": credits_view(account_credits),
+            }), 402
 
     with DATA_LOCK:
         thread["messages"].append(
@@ -7406,7 +7566,10 @@ def generate_image_route():
 
     if error:
         # Paid for up front; nothing was made. Give it back.
-        refund_charge(cost)
+        if creem_txn:
+            _creem_refund(creem_txn)
+        else:
+            refund_charge(cost)
         thread["updated"] = now_iso()
         save_thread(thread)
         return jsonify({"error": error}), 502
@@ -7510,9 +7673,11 @@ def _video_turn(system: str, user: str) -> str | None:
 def _video_refund_failed(job: dict) -> None:
     """A job the provider accepted and then could not finish: give the
     period's count back. Called by the engine exactly once per job."""
-    period = (job.get("params") or {}).get("period")
+    params = job.get("params") or {}
+    period = params.get("period")
     if period:
         db.video_refund(job["owner_id"], period)
+    _creem_refund(params.get("creem_txn"))
 
 
 def _video_webhook_token() -> str:
@@ -7929,8 +8094,17 @@ def video_generate():
             "quota": _video_quota_view(owner, plan, signed_in),
         }), 402
 
+    extra = {"period": period}
+    if creem_generation_on():
+        creem_txn, refusal = _creem_generation_charge("video", prompt)
+        if refusal:
+            db.video_refund(owner, period)
+            body, status = refusal
+            return jsonify(dict(body, quota=_video_quota_view(owner, plan, signed_in))), status
+        # Given back by _video_refund_failed if the job fails.
+        extra["creem_txn"] = creem_txn
     job = videogen.submit(owner, spec, backend_name, turn=_video_turn,
-                          extra={"period": period})
+                          extra=extra)
     quota = _video_quota_view(owner, plan, signed_in)
     if job["status"] == "failed":
         # Refused before it was ever accepted. The engine has already
@@ -8014,10 +8188,20 @@ def video_job_download(job_id):
 LIMIT_3D = Limiter(rate=6, per=60, burst=3)
 
 
+# 3D job id -> the Creem credit debit that paid for it, so a failed job
+# can be given back. model3d.py does not carry it on the job itself.
+_MODEL3D_TXN = {}
+_MODEL3D_TXN_LOCK = threading.Lock()
+
+
 def _model3d_refund(job):
-    """A job that failed gives its day's count back."""
+    """A job that failed gives its day's count back, and its credits."""
     if job and job.get("quota_key"):
         db.video_refund(job["owner_id"], job["quota_key"])
+    if job:
+        with _MODEL3D_TXN_LOCK:
+            txn = _MODEL3D_TXN.pop(job.get("id"), None)
+        _creem_refund(txn)
 
 
 model3d.start(on_failed=_model3d_refund)
@@ -8051,8 +8235,26 @@ def _model3d_start(owner, plan, signed_in, source, prompt="", image="", resoluti
         return None, ("You've made all %d of today's 3D models. More tomorrow%s."
                       % (limit, "" if plan == features.PRO else ", or more with Pro"),
                       402, {"upgrade_required": plan != features.PRO})
+    creem_txn = None
+    if creem_generation_on():
+        # An upload has no words to screen, so the request itself is
+        # described; Creem's rules ask for every generation to be
+        # screened, upload-driven ones included.
+        text = prompt if source == "text" else (
+            "Turn an uploaded photo into a 3D model" + (": " + prompt if prompt else ""))
+        creem_txn, refusal = _creem_generation_charge("3d", text)
+        if refusal:
+            db.video_refund(owner, key)
+            body, status = refusal
+            extra = {k: v for k, v in body.items() if k != "error"}
+            return None, (body["error"], status, extra)
     job = model3d.submit(owner, source, prompt=prompt, image=image,
                          resolution=resolution, quota_key=key)
+    if creem_txn:
+        with _MODEL3D_TXN_LOCK:
+            _MODEL3D_TXN[job["id"]] = creem_txn
+        if job.get("status") == "failed":
+            _creem_refund(_MODEL3D_TXN.pop(job["id"], None))
     return job, None
 
 

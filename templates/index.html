@@ -305,6 +305,13 @@
               <span>Settings</span>
             </button>
             <div class="profile-menu-sep" role="separator"></div>
+            <div class="profile-menu-legal">
+              <a href="/terms" target="_blank" rel="noopener">Terms</a> &middot;
+              <a href="/privacy" target="_blank" rel="noopener">Privacy</a> &middot;
+              <a href="/acceptable-use" target="_blank" rel="noopener">Acceptable use</a><br>
+              Help: <a href="mailto:{{ support_email }}">{{ support_email }}</a>
+            </div>
+            <div class="profile-menu-sep" role="separator"></div>
             <button type="button" class="profile-menu-item" id="profileAuth" role="menuitem">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span id="profileAuthLabel">Sign up or log in</span>
@@ -1778,6 +1785,13 @@
             from this tab — Pro stays until the end of the period you paid
             for.
           </p>
+          <p class="legal-links">
+            <a href="/terms" target="_blank" rel="noopener">Terms of Service</a> &middot;
+            <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a> &middot;
+            <a href="/acceptable-use" target="_blank" rel="noopener">Acceptable Use</a> &middot;
+            <a href="/refunds" target="_blank" rel="noopener">Refunds</a><br>
+            Support: <a href="mailto:{{ support_email }}">{{ support_email }}</a>
+          </p>
                   <div class="memory-divider"></div>
 
           <div class="appearance-section">
@@ -2161,6 +2175,20 @@
           <div class="about-status" id="aboutStatus">
             <span class="about-status-dot" id="aboutStatusDot"></span>
             <span id="aboutStatusText">checking…</span>
+          </div>
+
+          <div class="about-block">
+            <h3>Help &amp; legal</h3>
+            <p>Questions, billing, refunds or reporting misuse: email
+              <a href="mailto:{{ support_email }}">{{ support_email }}</a>.
+              We reply within two working days.</p>
+            <p class="legal-links">
+            <a href="/terms" target="_blank" rel="noopener">Terms of Service</a> &middot;
+            <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a> &middot;
+            <a href="/acceptable-use" target="_blank" rel="noopener">Acceptable Use</a> &middot;
+            <a href="/refunds" target="_blank" rel="noopener">Refunds</a><br>
+            Support: <a href="mailto:{{ support_email }}">{{ support_email }}</a>
+          </p>
           </div>
 
           <div class="about-block">

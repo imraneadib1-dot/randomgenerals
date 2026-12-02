@@ -100,27 +100,39 @@ def _headers():
             "Accept": "application/json"}
 
 
-def _post(path, body):
-    """-> (json, error). error is a sentence, never an exception."""
+def _call(method, path, body=None, params=None, timeout=20):
+    """-> (json, error, code). error is a sentence, never an exception;
+    code is Creem's machine-readable error code when it sent one."""
     try:
-        r = requests.post(api_base() + path, json=body, headers=_headers(),
-                          timeout=20)
+        r = requests.request(method, api_base() + path, json=body,
+                             params=params, headers=_headers(), timeout=timeout)
     except requests.RequestException as e:
-        return None, "Creem could not be reached (%s)." % e.__class__.__name__
+        return None, "Creem could not be reached (%s)." % e.__class__.__name__, "unreachable"
     try:
         data = r.json()
     except ValueError:
         data = {}
     if r.status_code >= 400:
-        detail = ""
+        detail, code = "", ""
         if isinstance(data, dict):
-            detail = (data.get("message") or data.get("error")
-                      or data.get("detail") or "")
+            err = data.get("error")
+            if isinstance(err, dict):
+                detail = err.get("message") or ""
+                code = str(err.get("code") or "")
+            else:
+                detail = (data.get("message") or err or data.get("detail") or "")
+                code = str(data.get("code") or "")
             if isinstance(detail, (list, dict)):
                 detail = str(detail)
         return None, "Creem answered %s%s" % (
-            r.status_code, (": " + str(detail)) if detail else ".")
-    return data if isinstance(data, dict) else {}, None
+            r.status_code, (": " + str(detail)) if detail else "."), (code or str(r.status_code))
+    return data if isinstance(data, dict) else {}, None, ""
+
+
+def _post(path, body):
+    """-> (json, error)."""
+    data, err, _code = _call("POST", path, body)
+    return data, err
 
 
 def create_checkout(user_id, email, success_url):
@@ -301,3 +313,97 @@ def parse_payment(payload):
         "current_period_end": obj.get("current_period_end_date"),
         "created": _iso(txn.get("created_at") or payload.get("created_at")),
     }
+
+
+# ----------------------------------------------------------------------
+# AI generation: Creem's content moderation and Customer Credits.
+#
+# Creem requires, for AI image and video products, that every generation
+# is (1) screened by its Moderation API and (2) paid for from the
+# buyer's "generation" credit wallet, which Creem fills when they buy a
+# product with a customerCredits feature (Pro grants a batch each
+# renewal). The debit carries the moderation id, so Creem can see that
+# nothing was generated without a check.
+# ----------------------------------------------------------------------
+GENERATION_WALLET = "generation"
+
+_wallets = {}          # customer id -> generation account id (cca_...)
+
+
+def moderate(prompt, external_id=""):
+    """Screen a generation request. -> (moderation_id, None) when it may
+    go ahead, else (None, (reason, kind)) where kind is "blocked" (the
+    request is refused) or "error" (the check could not be made).
+
+    Fails closed: no answer is a refusal, and "flag" is treated like
+    "deny", as Creem's go-live checklist requires."""
+    body = {"prompt": (prompt or "").strip()[:20000]}
+    if external_id:
+        body["external_id"] = str(external_id)[:200]
+    data, err, _code = _call("POST", "/moderation/prompt", body, timeout=15)
+    if err:
+        return None, (err, "error")
+    decision = str(data.get("decision") or "").lower()
+    if decision != "allow" or not data.get("id"):
+        return None, ("decision: %s" % (decision or "none"), "blocked")
+    return str(data["id"]), None
+
+
+def generation_wallet(customer_id):
+    """The customer's generation wallet id, or None when they have none
+    yet (Creem creates it on their first purchase). -> (id, error)."""
+    if not customer_id:
+        return None, None
+    if customer_id in _wallets:
+        return _wallets[customer_id], None
+    data, err, _code = _call("GET", "/customer-credits/accounts",
+                             params={"customer_id": customer_id, "limit": 100})
+    if err:
+        return None, err
+    items = data.get("items") or data.get("data") or data.get("accounts") or []
+    for acc in items if isinstance(items, list) else []:
+        if (str(acc.get("name") or "").lower() == GENERATION_WALLET
+                and str(acc.get("status") or "active") == "active"):
+            _wallets[customer_id] = acc.get("id")
+            return acc.get("id"), None
+    return None, None
+
+
+def _amount(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def wallet_balance(account_id):
+    """-> (credits, error)."""
+    data, err, _code = _call("GET", "/customer-credits/accounts/%s/balance" % account_id)
+    if err:
+        return None, err
+    return _amount(data.get("balance")), None
+
+
+def debit(account_id, amount, reference, moderation_id):
+    """Spend credits for one generation. -> (transaction_id, error, code).
+    code "insufficient_balance" means they have run out. The reference
+    doubles as the idempotency key, so a retried request never charges
+    twice."""
+    data, err, code = _call("POST", "/customer-credits/accounts/%s/debit" % account_id, {
+        "amount": str(int(amount)),
+        "reference": reference,
+        "idempotency_key": reference,
+        "moderation_id": moderation_id,
+    })
+    if err:
+        return None, err, code
+    return str(data.get("id") or ""), None, ""
+
+
+def reverse(transaction_id):
+    """Give back a debit whose generation did not happen. -> error or None."""
+    if not transaction_id:
+        return None
+    _data, err, _code = _call("POST", "/customer-credits/transactions/%s/reverse"
+                              % transaction_id, {})
+    return err

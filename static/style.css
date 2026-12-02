@@ -5031,3 +5031,10 @@ dialog.confirm[open] { animation: toastIn 0.18s cubic-bezier(0.2, 0.8, 0.2, 1); 
 .code-project-body > .code-block[hidden] {
   display: none;
 }
+
+
+/* Legal links and the support address - in the profile menu, Plan &
+   billing and Settings > About. Payment reviewers check for them. */
+.legal-links { font-size: 0.85em; line-height: 1.7; opacity: 0.85; margin-top: 10px; }
+.legal-links a, .profile-menu-legal a { color: inherit; text-decoration: underline; }
+.profile-menu-legal { font-size: 12px; line-height: 1.6; padding: 6px 12px; opacity: 0.75; }
